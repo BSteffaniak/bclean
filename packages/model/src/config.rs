@@ -617,6 +617,20 @@ impl Default for SelectSpec {
     }
 }
 
+impl SelectSpec {
+    /// What "safe to clean" means (the dashboard's "safe now" and its clean, `bclean clean
+    /// --auto`): the default selection, limited to stale items. Automatic rules include
+    /// package caches and temp files that are not tied to a project; without the staleness
+    /// requirement a cache used a minute ago was wiped along with the idle ones.
+    #[must_use]
+    pub fn safe() -> Self {
+        Self {
+            stale: Some(true),
+            ..Self::default()
+        }
+    }
+}
+
 /// Limits on a single policy run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]

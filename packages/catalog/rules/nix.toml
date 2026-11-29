@@ -14,6 +14,7 @@ os = ["MACOS", "LINUX"]
 [rules.nix_user_cache]
 category = "nix"
 description = "Nix evaluation and fetcher cache (~/.cache/nix)"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "TOOL_CACHE", regen_cost = "NETWORK" }

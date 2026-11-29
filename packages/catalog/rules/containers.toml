@@ -84,6 +84,7 @@ os = ["MACOS", "LINUX"]
 [rules.lima_cache]
 category = "containers"
 description = "Lima downloaded VM images cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }

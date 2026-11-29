@@ -3,6 +3,7 @@
 [rules.cmake_build_dir]
 category = "cmake"
 description = "CMake build tree (contains CMakeCache.txt); regenerate by re-running cmake configure and build"
+auto = true
 confidence = "HIGH"
 ephemeral = { kind = "BUILD_ARTIFACT", regen_cost = "CHEAP" }
 stale = { project_idle = "30d" }
@@ -23,6 +24,7 @@ not_under = ["**/node_modules/**"]
 [rules.meson_build_dir]
 category = "cmake"
 description = "Meson build directory (contains meson-private/)"
+auto = true
 confidence = "HIGH"
 ephemeral = { kind = "BUILD_ARTIFACT", regen_cost = "CHEAP" }
 stale = { project_idle = "30d" }
@@ -34,6 +36,7 @@ contains_any = ["meson-private"]
 [rules.ccache_cache]
 category = "cmake"
 description = "ccache compiler cache; `ccache -C` clears it"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "TOOL_CACHE", regen_cost = "CHEAP" }

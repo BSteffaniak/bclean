@@ -38,6 +38,7 @@ sibling_any = [
 [rules.gradle_user_caches]
 category = "jvm"
 description = "Gradle user caches (~/.gradle/caches): dependencies, transforms, build cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -48,6 +49,7 @@ path = ["~/.gradle/caches"]
 [rules.gradle_wrapper_dists]
 category = "jvm"
 description = "Downloaded Gradle distributions (~/.gradle/wrapper/dists)"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -91,6 +93,7 @@ sibling_any = ["pom.xml"]
 [rules.sbt_target]
 category = "jvm"
 description = "sbt build output (target/ and project/target next to build.sbt)"
+auto = true
 confidence = "HIGH"
 ephemeral = { kind = "BUILD_ARTIFACT", regen_cost = "CHEAP" }
 stale = { project_idle = "30d" }
@@ -102,6 +105,7 @@ sibling_any = ["build.sbt"]
 [rules.coursier_cache]
 category = "jvm"
 description = "Coursier (sbt/Scala) artifact cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }

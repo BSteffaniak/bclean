@@ -17,6 +17,7 @@ os = ["MACOS"]
 [rules.macos_user_logs]
 category = "os"
 description = "Per-application logs under ~/Library/Logs"
+auto = true
 confidence = "HIGH"
 priority = -10
 ephemeral = { kind = "LOG", regen_cost = "FREE" }
@@ -72,6 +73,7 @@ os = ["MACOS"]
 [rules.macos_user_temp]
 category = "os"
 description = "Per-user temporary files ($TMPDIR, and X/ code-signing clones) under /private/var/folders"
+auto = true
 confidence = "HIGH"
 priority = -50
 ephemeral = { kind = "TEMP", regen_cost = "FREE" }
@@ -94,6 +96,7 @@ not_live = { special = true, names = [
 [rules.unix_temp]
 category = "os"
 description = "Temporary files (/tmp, /var/tmp)"
+auto = true
 confidence = "HIGH"
 priority = -50
 ephemeral = { kind = "TEMP", regen_cost = "FREE" }
@@ -140,6 +143,7 @@ os = ["LINUX"]
 [rules.linux_crash_dumps]
 category = "os"
 description = "System crash reports (/var/crash, systemd-coredump)"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "CRASH_DUMP", regen_cost = "FREE" }
@@ -163,6 +167,7 @@ os = ["LINUX"]
 [rules.windows_temp]
 category = "os"
 description = "Per-user temporary files (%LOCALAPPDATA%/Temp)"
+auto = true
 confidence = "HIGH"
 priority = -50
 ephemeral = { kind = "TEMP", regen_cost = "FREE" }

@@ -153,8 +153,13 @@ alarms, and can auto-clean).
   index, volume history, and the journal; `Request::Dashboard` serves it, and the TUI, `bclean
   status`, and the bmux plugin all render the same numbers. Paths inside nested roots are taken
   from the deepest root and counted once.
-- "Safe now" is exactly what the default automatic selection (`SelectSpec::default()`) picks, so
-  the number matches what `c` plans. Projects are the nearest directories holding a project
+- "Safe now" is exactly what `SelectSpec::safe()` picks (stale items of automatic rules), so
+  the number matches what `c` plans; the idle window (`i`/`I`) decides what counts as stale.
+  Automatic is opt-out: built-in rules for anything ephemeral, high-confidence, and not
+  expensive to regenerate (build output, temp files, logs, package caches, dependencies) are
+  `auto`; kept manual are browser and IDE caches (held open by running apps), virtualenvs
+  (may hold hand-installed packages), trash, VM and container images. A user layer can set
+  `[rules.<id>] auto = false`. Projects are the nearest directories holding a project
   marker (`.git`, `Cargo.toml`, `package.json`, ...), outside tool-managed trees.
 - Volume composition matches roots to volumes by device id; the forecast is a least-squares
   trend over the last 7 days of samples (shown after 6 hours of history).

@@ -18,6 +18,7 @@ path = [
 [rules.go_mod_cache]
 category = "go"
 description = "Go module download cache (GOPATH/pkg/mod); files are read-only, so only `go clean -modcache` removes it"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -43,6 +44,7 @@ path = [
 [rules.gopls_cache]
 category = "go"
 description = "gopls language server cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "TOOL_CACHE", regen_cost = "CHEAP" }

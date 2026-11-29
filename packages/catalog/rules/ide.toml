@@ -83,6 +83,7 @@ path = ["~/.android/avd"]
 [rules.android_build_cache]
 category = "ide"
 description = "Android Gradle plugin and emulator caches (~/.android/cache, ~/.android/build-cache)"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "TOOL_CACHE", regen_cost = "NETWORK" }

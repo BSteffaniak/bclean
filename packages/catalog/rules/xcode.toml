@@ -45,6 +45,7 @@ os = ["MACOS"]
 [rules.xcode_products]
 category = "xcode"
 description = "Xcode exported products and previews caches"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "BUILD_ARTIFACT", regen_cost = "CHEAP" }
@@ -60,6 +61,7 @@ os = ["MACOS"]
 [rules.xcode_ios_device_logs]
 category = "xcode"
 description = "Device logs collected by Xcode"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "LOG", regen_cost = "FREE" }
@@ -120,6 +122,7 @@ sibling_any = ["Package.swift"]
 [rules.swiftpm_cache]
 category = "xcode"
 description = "Swift Package Manager global repository cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -130,6 +133,7 @@ path = ["~/Library/Caches/org.swift.swiftpm", "~/.cache/org.swift.swiftpm"]
 [rules.cocoapods_cache]
 category = "xcode"
 description = "CocoaPods download cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -162,6 +166,7 @@ sibling_any = ["Cartfile", "Cartfile.resolved"]
 [rules.carthage_cache]
 category = "xcode"
 description = "Carthage global cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }

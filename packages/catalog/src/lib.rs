@@ -248,8 +248,17 @@ mod tests {
                 );
                 assert_eq!(rule.confidence, Confidence::High, "{id}: auto needs HIGH");
                 assert!(
-                    !matches!(rule.action, ActionSpec::Report),
-                    "{id}: auto REPORT is pointless"
+                    !matches!(rule.action, ActionSpec::Report | ActionSpec::Trash),
+                    "{id}: auto must free space"
+                );
+                let ephemeral = rule.ephemeral.unwrap();
+                assert!(
+                    ephemeral.regen_cost != bclean_model::RegenCost::Expensive,
+                    "{id}: auto must be cheap to regenerate"
+                );
+                assert!(
+                    ephemeral.kind != EphemeralKind::Trash,
+                    "{id}: emptying a trash is the user's call"
                 );
             }
             if rule.ephemeral.is_none() {

@@ -25,6 +25,7 @@ sibling_any = ["build.zig"]
 [rules.zig_global_cache]
 category = "zig"
 description = "Zig global cache (compiled std, packages)"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "TOOL_CACHE", regen_cost = "NETWORK" }

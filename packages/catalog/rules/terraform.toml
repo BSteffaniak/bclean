@@ -24,6 +24,7 @@ name = [".terragrunt-cache"]
 [rules.terraform_plugin_cache]
 category = "terraform"
 description = "Shared Terraform provider plugin cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }

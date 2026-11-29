@@ -409,8 +409,8 @@ fn collect_items(scope: &[ScopedRoot]) -> Vec<Item<'_>> {
     top
 }
 
-/// Paths an automatic clean (the default policy selection) would pick: never build output of
-/// a project in use.
+/// Paths safe to clean ([`SelectSpec::safe`], as [`crate::Engine::plan_auto`] picks them):
+/// stale items of automatic rules, never build output of a project in use.
 fn safe_paths(items: &[Item<'_>], active: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
     let candidates: Vec<Candidate> = items
         .iter()
@@ -418,7 +418,7 @@ fn safe_paths(items: &[Item<'_>], active: &BTreeSet<PathBuf>) -> BTreeSet<PathBu
         .map(|i| Candidate::new(i.path, None, i.class.clone()))
         .collect();
     bclean_policy::select(
-        &SelectSpec::default(),
+        &SelectSpec::safe(),
         &BudgetSpec::default(),
         &candidates,
         None,

@@ -3,6 +3,7 @@
 [rules.dart_tool]
 category = "dart"
 description = "Dart/Flutter per-project tool state (.dart_tool/ next to pubspec.yaml); restored by `dart pub get`"
+auto = true
 confidence = "HIGH"
 ephemeral = { kind = "DEPENDENCIES", regen_cost = "CHEAP" }
 stale = { project_idle = "30d" }
@@ -14,6 +15,7 @@ sibling_any = ["pubspec.yaml"]
 [rules.flutter_build]
 category = "dart"
 description = "Flutter build output (build/ next to pubspec.yaml); `flutter clean` removes it"
+auto = true
 confidence = "HIGH"
 ephemeral = { kind = "BUILD_ARTIFACT", regen_cost = "CHEAP" }
 stale = { project_idle = "30d" }
@@ -25,6 +27,7 @@ sibling_all = ["pubspec.yaml", ".metadata"]
 [rules.pub_cache]
 category = "dart"
 description = "Dart pub package cache; `dart pub cache clean` empties it"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }

@@ -24,6 +24,7 @@ path = ["~/.cache/bazel", "/private/var/tmp/_bazel_*", "~/_bazel_*"]
 [rules.bazel_disk_cache]
 category = "bazel"
 description = "Bazel/Bazelisk download and disk caches"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "TOOL_CACHE", regen_cost = "NETWORK" }

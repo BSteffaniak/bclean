@@ -432,6 +432,25 @@ mod tests {
     }
 
     #[test]
+    fn safe_selection_skips_fresh_items() {
+        let mut fresh = candidate("/cache/fresh", GIB, 9.0, Some(10));
+        fresh.classification.staleness.stale = false;
+        fresh.classification.staleness.project_scoped = false;
+        let mut idle = candidate("/cache/idle", GIB, 1.0, Some(10_000));
+        idle.classification.staleness.stale = true;
+        let cands = vec![fresh, idle];
+        let budget = BudgetSpec::default();
+        assert_eq!(
+            paths(&select(&SelectSpec::default(), &budget, &cands, None, None)),
+            ["/cache/fresh", "/cache/idle"]
+        );
+        assert_eq!(
+            paths(&select(&SelectSpec::safe(), &budget, &cands, None, None)),
+            ["/cache/idle"]
+        );
+    }
+
+    #[test]
     fn target_and_budget_stop_selection() {
         let cands = vec![
             candidate("/p/a", 5 * GIB, 4.0, None),

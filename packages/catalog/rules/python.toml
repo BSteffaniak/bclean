@@ -65,6 +65,7 @@ name = [".pytype", ".pyre", ".hypothesis"]
 [rules.python_tox]
 category = "python"
 description = "tox environments (.tox/ next to tox.ini, setup.cfg, or pyproject.toml)"
+auto = true
 confidence = "HIGH"
 ephemeral = { kind = "DEPENDENCIES", regen_cost = "NETWORK" }
 action = { kind = "DELETE" }
@@ -75,6 +76,7 @@ sibling_any = ["tox.ini", "setup.cfg", "pyproject.toml"]
 [rules.python_nox]
 category = "python"
 description = "nox sessions (.nox/ next to noxfile.py)"
+auto = true
 confidence = "HIGH"
 ephemeral = { kind = "DEPENDENCIES", regen_cost = "NETWORK" }
 action = { kind = "DELETE" }
@@ -97,6 +99,7 @@ not_under = ["**/site-packages/**"]
 [rules.pip_cache]
 category = "python"
 description = "pip HTTP and wheel cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -107,6 +110,7 @@ path = ["~/Library/Caches/pip", "~/.cache/pip", "%LOCALAPPDATA%/pip/Cache"]
 [rules.uv_cache]
 category = "python"
 description = "uv package cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -117,6 +121,7 @@ path = ["~/.cache/uv", "%LOCALAPPDATA%/uv/cache"]
 [rules.poetry_cache]
 category = "python"
 description = "Poetry package and virtualenv cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -131,6 +136,7 @@ path = [
 [rules.pipenv_cache]
 category = "python"
 description = "Pipenv cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -145,6 +151,7 @@ path = [
 [rules.conda_pkgs]
 category = "python"
 description = "Conda package tarball cache; conda clean removes unused packages"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }

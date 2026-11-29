@@ -11,20 +11,42 @@ action = { kind = "COMMAND", run = "cargo clean", cwd = "{parent}", fallback = "
 # Inside `[trim]` paths, only the runnable outputs survive: release binaries (also of
 # cross-compiled targets) and the dynamic libraries next to them.
 keep = [
-  { glob = "release/*", executable = true },
-  { glob = "*/release/*", executable = true },
-  { glob = "release/*.{dylib,so,dll}" },
-  { glob = "*/release/*.{dylib,so,dll}" },
+    { glob = "release/*", executable = true },
+    { glob = "*/release/*", executable = true },
+    { glob = "release/*.{dylib,so,dll}" },
+    { glob = "*/release/*.{dylib,so,dll}" },
 ]
 # What Cargo and its usual companions create in target/. Profile and target-triple directories
 # (custom ones included) are recognized by the markers Cargo leaves in them; anything else (a
 # dev database kept in target/) is never cleaned with it.
 owned = { names = [
-  "debug", "release", "doc", "package", "tmp", "build", "deps", "examples", "incremental",
-  ".fingerprint", "nextest", "criterion", "llvm-cov-target", "llvm-cov", "flycheck*",
-  "rust-analyzer", "rust-project.json", ".rustc_info.json", "CACHEDIR.TAG", ".cargo-lock",
-  ".package-cache",
-], markers = [".fingerprint", ".cargo-lock", "incremental", "CACHEDIR.TAG"] }
+    "debug",
+    "release",
+    "doc",
+    "package",
+    "tmp",
+    "build",
+    "deps",
+    "examples",
+    "incremental",
+    ".fingerprint",
+    "nextest",
+    "criterion",
+    "llvm-cov-target",
+    "llvm-cov",
+    "flycheck*",
+    "rust-analyzer",
+    "rust-project.json",
+    ".rustc_info.json",
+    "CACHEDIR.TAG",
+    ".cargo-lock",
+    ".package-cache",
+], markers = [
+    ".fingerprint",
+    ".cargo-lock",
+    "incremental",
+    "CACHEDIR.TAG",
+] }
 [rules.cargo_target.match]
 name = ["target"]
 sibling_any = ["Cargo.toml"]
@@ -33,6 +55,7 @@ not_under = ["~/.cargo/**"]
 [rules.cargo_registry_cache]
 category = "rust"
 description = "Downloaded crate archives (~/.cargo/registry/cache); re-downloaded on demand"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -54,6 +77,7 @@ path = ["~/.cargo/registry/src"]
 [rules.cargo_git_checkouts]
 category = "rust"
 description = "Checked-out git dependencies (~/.cargo/git/checkouts); recreated from the git db on demand"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "CHEAP" }
@@ -64,6 +88,7 @@ path = ["~/.cargo/git/checkouts"]
 [rules.cargo_git_db]
 category = "rust"
 description = "Bare git dependency repositories (~/.cargo/git/db); re-cloned on demand"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
@@ -74,6 +99,7 @@ path = ["~/.cargo/git/db"]
 [rules.sccache_cache]
 category = "rust"
 description = "sccache compiler cache"
+auto = true
 confidence = "HIGH"
 priority = 10
 ephemeral = { kind = "TOOL_CACHE", regen_cost = "CHEAP" }

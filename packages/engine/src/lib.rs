@@ -1895,12 +1895,13 @@ impl Engine {
         out
     }
 
-    /// Policy-style plan with default selection (auto-safe ephemeral items) over every root.
+    /// Plan of everything safe to clean ([`SelectSpec::safe`]: stale items of automatic
+    /// rules) over every root.
     #[must_use]
     pub fn plan_auto(&self) -> Plan {
         let candidates = self.automatic_candidates();
         let chosen = bclean_policy::select(
-            &SelectSpec::default(),
+            &SelectSpec::safe(),
             &BudgetSpec::default(),
             &candidates,
             None,
