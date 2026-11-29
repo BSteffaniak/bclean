@@ -430,9 +430,9 @@ async fn foreign_content_in_build_output_is_kept() {
 }
 
 /// Losing change history for a whole root over and over (dropped events under heavy load)
-/// must not turn into back-to-back full scans.
+/// must not turn into back-to-back passes over the root, let alone full scans.
 #[tokio::test(flavor = "multi_thread")]
-async fn lost_history_rescans_are_rate_limited() {
+async fn lost_history_reconciles_are_rate_limited() {
     let (_dir, root, engine) = setup("[monitor]\nrescan_budget_percent = 1\n").await;
     engine.scan(&root).await.unwrap();
     let lost = || bclean_watch::ChangeBatch {
@@ -440,27 +440,121 @@ async fn lost_history_rescans_are_rate_limited() {
         must_full_rescan: true,
         cursor: None,
     };
-    let full_scans = || engine.root_statuses()[0].full_scans;
+    let status = || engine.root_statuses()[0].clone();
 
     engine.apply_batch(lost()).await.unwrap();
-    assert_eq!(full_scans(), 2, "the first loss is rescanned right away");
+    assert_eq!(
+        status().reconciles,
+        1,
+        "the first loss is reconciled right away"
+    );
     for _ in 0..5 {
         engine.apply_batch(lost()).await.unwrap();
         engine.refresh_deferred().await.unwrap();
     }
-    assert_eq!(full_scans(), 2, "later losses wait for the rescan budget");
+    assert_eq!(
+        status().reconciles,
+        1,
+        "later losses wait for the rescan budget"
+    );
 
     // The queued losses run once, together, when the budget allows.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while full_scans() == 2 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    while status().reconciles == 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         engine.refresh_deferred().await.unwrap();
     }
-    assert_eq!(full_scans(), 3);
+    assert_eq!(status().reconciles, 2);
+    assert_eq!(
+        status().full_scans,
+        1,
+        "lost history never cost a full scan"
+    );
 
     // Explicit rescans are never limited.
     engine.rescan(&root, false).await.unwrap();
-    assert_eq!(full_scans(), 4);
+    assert_eq!(status().full_scans, 2);
+}
+
+/// After lost history, a reconcile finds what changed by directory modification times and
+/// re-lists only those directories: additions, removals, renames, and replacements anywhere
+/// in the tree, without a full scan.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_history_is_reconciled_without_a_full_scan() {
+    let (_dir, root, engine) = setup("").await;
+    write(&root.join("docs/a/b/c/old.txt"), 1_000);
+    write(&root.join("docs/gone/x.txt"), 2_000);
+    write(&root.join("docs/moved/y.txt"), 3_000);
+    write(&root.join("docs/swap/z.txt"), 4_000);
+    write(&root.join("quiet/q.txt"), 5_000);
+    engine.scan(&root).await.unwrap();
+
+    write(&root.join("docs/a/b/c/new.txt"), 7_000);
+    std::fs::remove_dir_all(root.join("docs/gone")).unwrap();
+    std::fs::rename(root.join("docs/moved"), root.join("docs/a/moved")).unwrap();
+    std::fs::remove_dir_all(root.join("docs/swap")).unwrap();
+    write(&root.join("docs/swap"), 6_000);
+    write(&root.join("fresh/deep/er/f.txt"), 8_000);
+    engine
+        .apply_batch(bclean_watch::ChangeBatch {
+            dirty: vec![root.clone()],
+            must_full_rescan: true,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+
+    let status = engine.root_statuses()[0].clone();
+    assert_eq!((status.full_scans, status.reconciles), (1, 1));
+    let tree = engine.tree(&root).unwrap();
+    let size = |p: &str| {
+        tree.find(&root.join(p))
+            .map(|n| tree.info(n).total_apparent)
+    };
+    assert_eq!(size("docs/a/b/c/new.txt"), Some(7_000));
+    assert_eq!(size("docs/a/b/c/old.txt"), Some(1_000));
+    assert_eq!(size("docs/gone"), None);
+    assert_eq!(size("docs/moved"), None);
+    assert_eq!(size("docs/a/moved/y.txt"), Some(3_000));
+    assert_eq!(
+        tree.find(&root.join("docs/swap")).map(|n| tree.kind(n)),
+        Some(bclean_tree::EntryKind::File)
+    );
+    assert_eq!(size("fresh/deep/er/f.txt"), Some(8_000));
+    assert_eq!(size("quiet/q.txt"), Some(5_000));
+    // Aggregates match a scan from scratch.
+    let total = tree.info(bclean_tree::NodeId::ROOT).total_apparent;
+    drop(tree);
+    engine.rescan(&root, false).await.unwrap();
+    let rescanned = engine.tree(&root).unwrap();
+    assert_eq!(
+        rescanned.info(bclean_tree::NodeId::ROOT).total_apparent,
+        total
+    );
+}
+
+/// Once a root's last complete scan is older than `monitor.full_rescan_interval`, lost
+/// history is answered with a complete rescan, which also sees files rewritten in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_history_rescans_completely_once_the_last_full_scan_is_old() {
+    let (_dir, root, engine) = setup("[monitor]\nfull_rescan_interval = 0\n").await;
+    write(&root.join("docs/log.txt"), 1_000);
+    engine.scan(&root).await.unwrap();
+    // Rewritten in place: the directory's own entries (and time) may not change.
+    write(&root.join("docs/log.txt"), 9_000);
+    engine
+        .apply_batch(bclean_watch::ChangeBatch {
+            dirty: vec![root.clone()],
+            must_full_rescan: true,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    let status = engine.root_statuses()[0].clone();
+    assert_eq!((status.full_scans, status.reconciles), (2, 0));
+    let tree = engine.tree(&root).unwrap();
+    let log = tree.find(&root.join("docs/log.txt")).unwrap();
+    assert_eq!(tree.info(log).total_apparent, 9_000);
 }
 
 /// A loss whose rescan waits for the rescan budget must survive a restart: until it is
@@ -495,8 +589,9 @@ async fn snapshots_keep_the_cursor_from_before_unreconciled_losses() {
         bclean_watch::WatchCursor::from_bytes(&meta.cursor.unwrap()).unwrap()
     };
 
-    // Rescanned at once: the snapshot moves on to the loss's cursor.
+    // Reconciled at once: the next save moves on to the loss's cursor.
     engine.apply_batch(lost(1)).await.unwrap();
+    engine.persist_all().await.unwrap();
     assert_eq!(saved().await, cursor(1));
 
     // Deferred by the budget: later saves keep the cursor from before the loss.
@@ -513,14 +608,15 @@ async fn snapshots_keep_the_cursor_from_before_unreconciled_losses() {
     engine.persist_all().await.unwrap();
     assert_eq!(saved().await, cursor(1));
 
-    // Once the deferred rescan ran, the current cursor is saved again.
-    let full_scans = || engine.root_statuses()[0].full_scans;
-    let before = full_scans();
+    // Once the deferred reconcile ran, the current cursor is saved again.
+    let reconciles = || engine.root_statuses()[0].reconciles;
+    let before = reconciles();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while full_scans() == before && std::time::Instant::now() < deadline {
+    while reconciles() == before && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         engine.refresh_deferred().await.unwrap();
     }
+    engine.persist_all().await.unwrap();
     assert_eq!(saved().await, cursor(3));
 }
 
@@ -638,11 +734,12 @@ async fn changes_update_every_root_containing_them() {
     );
 }
 
-/// Lost history inside a nested root is rescanned there once; outer roots copy the result
-/// (with its classifications) instead of rescanning the same subtree themselves.
+/// A rescan inside a nested root runs there once; outer roots copy the result (with its
+/// classifications) instead of rescanning the same subtree themselves. Lost history is
+/// reconciled by the deepest root covering it, and outer roots re-list the same directories.
 #[tokio::test(flavor = "multi_thread")]
-async fn nested_rescans_are_copied_into_outer_roots() {
-    // No rescan budget: the second loss is rescanned at once.
+async fn nested_roots_share_rescans_and_reconciles() {
+    // No rescan budget: every loss is reconciled at once.
     let (_dir, root, engine) = setup("[monitor]\nrescan_budget_percent = 100\n").await;
     let inner = root.join("web");
     write(&inner.join("lib/main.js"), 1_000);
@@ -669,22 +766,31 @@ async fn nested_rescans_are_copied_into_outer_roots() {
             }
         }
     };
+    let status = |r: &Path| {
+        engine
+            .root_statuses()
+            .into_iter()
+            .find(|s| s.root == r)
+            .unwrap()
+    };
 
     // A subtree of the nested root.
     let lib = inner.join("lib/index.js");
     write(&lib, 3_000);
-    engine.apply_batch(lost(inner.join("lib"))).await.unwrap();
+    engine.rescan(&inner.join("lib"), false).await.unwrap();
     assert!(has(&inner, &lib));
     wait_for_outer(lib.clone()).await;
-    let statuses = engine.root_statuses();
-    let full_scans = |r: &Path| statuses.iter().find(|s| s.root == r).unwrap().full_scans;
-    assert_eq!(full_scans(&root), 1, "the outer root was fully rescanned");
+    assert_eq!(
+        status(&root).full_scans,
+        1,
+        "the outer root was fully rescanned"
+    );
 
     // The nested root as a whole (a full scan there).
     let cargo = inner.join("api/Cargo.toml");
     write(&cargo, 10);
     write(&inner.join("api/target/debug/app"), 30_000);
-    engine.apply_batch(lost(inner.clone())).await.unwrap();
+    engine.rescan(&inner, false).await.unwrap();
     let target = inner.join("api/target");
     wait_for_outer(target.clone()).await;
     assert!(
@@ -694,10 +800,12 @@ async fn nested_rescans_are_copied_into_outer_roots() {
             .any(|c| c.path == target),
         "the copied classifications are missing"
     );
-    let statuses = engine.root_statuses();
-    let full_scans = |r: &Path| statuses.iter().find(|s| s.root == r).unwrap().full_scans;
-    assert_eq!(full_scans(&inner), 2);
-    assert_eq!(full_scans(&root), 1, "the outer root was fully rescanned");
+    assert_eq!(status(&inner).full_scans, 2);
+    assert_eq!(
+        status(&root).full_scans,
+        1,
+        "the outer root was fully rescanned"
+    );
     let sizes = |r: &Path| {
         let tree = engine.tree(r).unwrap();
         tree.info(tree.find(&inner).unwrap()).total_allocated
@@ -707,6 +815,26 @@ async fn nested_rescans_are_copied_into_outer_roots() {
         sizes(&inner),
         "the copy differs from the original"
     );
+
+    // History lost for the outer root as a whole: each root reconciles its own part (the
+    // outer one skips the nested root), and both learn of every change.
+    let in_inner = inner.join("lib/more/new.js");
+    let in_outer = root.join("app/src/main.rs");
+    write(&in_inner, 5_000);
+    write(&in_outer, 6_000);
+    engine.apply_batch(lost(root.clone())).await.unwrap();
+    assert!(has(&inner, &in_inner));
+    assert!(has(&root, &in_inner));
+    assert!(has(&root, &in_outer));
+    assert_eq!(
+        (status(&root).reconciles, status(&inner).reconciles),
+        (1, 1)
+    );
+    assert_eq!(
+        (status(&root).full_scans, status(&inner).full_scans),
+        (1, 2)
+    );
+    assert_eq!(sizes(&root), sizes(&inner), "the roots disagree");
 }
 
 /// The dashboard summarizes reclaimable data by kind, category, and project, counting nested

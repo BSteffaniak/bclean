@@ -326,6 +326,16 @@ pub struct PolicyOutcome {
     pub report: Option<ExecutionReport>,
 }
 
+/// A reconcile of lost change history re-lists directories modified within this long before
+/// the loss was reported, whatever their recorded time (see [`refresh::stale_dirs`]): the
+/// events lost were for changes shortly before it, possibly within the second of an earlier
+/// listing.
+const RECONCILE_SLACK: Duration = Duration::from_mins(5);
+
+/// Shallow refreshes of more directories than this work on a copy of the tree (see
+/// [`Engine::refresh_locked`]).
+const SHALLOW_IN_PLACE_DIRS: usize = 256;
+
 /// Directory under the data dir for expanded subtrees handed to IPC clients.
 const EXPANDED_DIR: &str = "expanded";
 
@@ -349,8 +359,13 @@ struct RootState {
     full_scans: u64,
     /// Incremental refreshes applied since the engine started.
     refreshes: u64,
+    /// Reconciles of lost change history completed since the engine started.
+    reconciles: u64,
     /// Watcher-requested subtree rescans waiting for the rescan budget.
     pending_rescans: BTreeSet<PathBuf>,
+    /// Unix time from which directory modification times are distrusted by the reconcile of
+    /// `pending_rescans` (see [`refresh::stale_dirs`]).
+    pending_since: Option<i64>,
     /// Earliest start of the next watcher-requested rescan (see
     /// `monitor.rescan_budget_percent`).
     rescan_not_before: Option<Instant>,
@@ -1196,15 +1211,31 @@ impl Engine {
         })
     }
 
-    /// Queues complete rescans of subtrees whose change history is incomplete, and runs them
-    /// as the rescan budget allows: after a rescan that took `T`, the next one in that root
-    /// waits `T × (100 / monitor.rescan_budget_percent − 1)`. Requests arriving meanwhile are
+    /// Queues reconciles of subtrees whose change history is incomplete, and runs them as the
+    /// rescan budget allows: after a pass that took `T`, the next one in that root waits
+    /// `T × (100 / monitor.rescan_budget_percent − 1)`. Requests arriving meanwhile are
     /// merged and run together once due (from here or [`Engine::refresh_deferred`]).
     ///
     /// Event history is lost under heavy filesystem load (dropped events, coalesced
-    /// `MustScanSubDirs`), often for a whole root. Without a budget, every loss of a large
-    /// root costs a full scan on every core, back to back for as long as the load lasts.
-    async fn request_rescans(&self, dirs: Vec<PathBuf>) -> Result<()> {
+    /// `MustScanSubDirs`), often for a whole root. Each loss used to cost a complete rescan of
+    /// that root on every core (30 seconds for a home directory of 4.5M files, every ten
+    /// minutes during builds); see [`Self::run_due_rescans`] for what replaced it.
+    ///
+    /// A lost path above a nested root (`/Users` around `~`) is handed to that root as well:
+    /// every root reconciles only what no root inside it covers.
+    async fn request_rescans(&self, mut dirs: Vec<PathBuf>) -> Result<()> {
+        let roots = self.roots();
+        let covered: Vec<PathBuf> = roots
+            .iter()
+            .filter(|root| {
+                dirs.iter()
+                    .any(|d| root.starts_with(d) && root.as_path() != d.as_path())
+            })
+            .cloned()
+            .collect();
+        dirs.extend(covered);
+        let since =
+            unix_now().saturating_sub(i64::try_from(RECONCILE_SLACK.as_secs()).unwrap_or(i64::MAX));
         for (root, dirs) in self.group_by_root(dirs, false) {
             let slot = self.slot(&root);
             {
@@ -1216,20 +1247,29 @@ impl Engine {
                     && state.pending_rescans.is_empty()
                 {
                     log::info!(
-                        "deferring rescan of {} subtree(s) in {} by {:.0?} (rescan budget)",
+                        "deferring reconcile of {} subtree(s) in {} by {:.0?} (rescan budget)",
                         dirs.len(),
                         root.display(),
                         wait
                     );
                 }
                 state.pending_rescans.extend(dirs);
+                state.pending_since = Some(state.pending_since.map_or(since, |s| s.min(since)));
             }
             self.run_due_rescans(&slot).await?;
         }
         Ok(())
     }
 
-    /// Runs `slot`'s pending rescans if the rescan budget allows.
+    /// Runs `slot`'s pending lost-history work if the rescan budget allows, at background
+    /// priority:
+    ///
+    /// * normally a reconcile: one `lstat` per directory finds those whose entries changed
+    ///   (see [`refresh::stale_dirs`]), and only those are re-listed, in this root and the
+    ///   roots around it, like directories named by change events
+    /// * a complete rescan of the root when its last one is older than
+    ///   `monitor.full_rescan_interval`, for what a reconcile cannot see (files rewritten in
+    ///   place), or when the root itself is gone
     async fn run_due_rescans(&self, slot: &Arc<RootSlot>) -> Result<()> {
         let due = |state: &RootState| {
             !state.pending_rescans.is_empty()
@@ -1238,13 +1278,21 @@ impl Engine {
         if !due(&slot.state.read()) {
             return Ok(());
         }
-        let _op = slot.op.lock().await;
-        let dirs = {
+        let op = slot.op.lock().await;
+        let (dirs, since, tree, scanned_at) = {
             let mut state = slot.state.write();
-            if !due(&state) || state.tree.is_none() {
+            let Some(tree) = state.tree.clone() else {
+                return Ok(());
+            };
+            if !due(&state) {
                 return Ok(());
             }
-            std::mem::take(&mut state.pending_rescans)
+            (
+                std::mem::take(&mut state.pending_rescans),
+                state.pending_since.take(),
+                tree,
+                state.scanned_at,
+            )
         };
         // Nested requests are covered by their ancestors.
         let mut outer: Vec<PathBuf> = Vec::with_capacity(dirs.len());
@@ -1253,23 +1301,30 @@ impl Engine {
                 outer.push(dir);
             }
         }
-        log::info!(
-            "change history incomplete; rescanning {} subtree(s) in {}: {:?}",
-            outer.len(),
-            slot.root.display(),
-            outer.iter().take(5).collect::<Vec<_>>()
-        );
+        let settings = self.settings();
+        let monitor = &settings.config().monitor;
+        let now = unix_now();
+        let complete_after =
+            i64::try_from(monitor.full_rescan_interval.duration().as_secs()).unwrap_or(i64::MAX);
+        let complete = scanned_at.is_none_or(|at| now.saturating_sub(at) >= complete_after);
         let started = Instant::now();
-        let result = self
-            .refresh_locked(slot, outer, RefreshMode::Deep { expand: false }, true)
-            .await;
-        let percent = u32::from(
-            self.settings()
-                .config()
-                .monitor
-                .rescan_budget_percent
-                .clamp(1, 100),
-        );
+        let result = if complete {
+            log::info!(
+                "change history incomplete in {} and its last complete scan is over {:?} old; \
+                 rescanning it",
+                slot.root.display(),
+                monitor.full_rescan_interval.duration()
+            );
+            let result = self.full_scan_locked(slot, None, true).await.map(drop);
+            drop(op);
+            result
+        } else {
+            let since = since.unwrap_or_else(|| {
+                now.saturating_sub(i64::try_from(RECONCILE_SLACK.as_secs()).unwrap_or(0))
+            });
+            self.reconcile(slot, op, tree, outer, since).await
+        };
+        let percent = u32::from(monitor.rescan_budget_percent.clamp(1, 100));
         let cooldown = started.elapsed() * (100 - percent) / percent;
         let mut state = slot.state.write();
         state.rescan_not_before = Some(Instant::now() + cooldown);
@@ -1280,7 +1335,61 @@ impl Engine {
             state.unsaved_since.get_or_insert_with(Instant::now);
         }
         drop(state);
-        result.map(drop)
+        result
+    }
+
+    /// Reconciles `starts` in `slot` (see [`Self::run_due_rescans`]), releasing `op` once the
+    /// directories to re-list are known so they can be refreshed in every root covering them.
+    async fn reconcile(
+        &self,
+        slot: &Arc<RootSlot>,
+        op: tokio::sync::MutexGuard<'_, ()>,
+        tree: Arc<Tree>,
+        starts: Vec<PathBuf>,
+        since: i64,
+    ) -> Result<()> {
+        log::info!(
+            "change history incomplete; reconciling {} subtree(s) in {}: {:?}",
+            starts.len(),
+            slot.root.display(),
+            starts.iter().take(5).collect::<Vec<_>>()
+        );
+        // Nested roots reconcile themselves (see `request_rescans`).
+        let inner: Vec<PathBuf> = self
+            .roots()
+            .into_iter()
+            .filter(|r| r != &slot.root && r.starts_with(&slot.root))
+            .collect();
+        let threads = Self::scan_options(&self.settings(), &slot.root)
+            .0
+            .effective_threads();
+        let started = Instant::now();
+        let found = tokio::task::spawn_blocking(move || {
+            let _priority = bclean_scan::Background::enter();
+            refresh::stale_dirs(&tree, &starts, since, &inner, threads, true)
+        })
+        .await?;
+        let Some(stale) = found else {
+            log::info!("{} changed at its root; rescanning it", slot.root.display());
+            let result = self.full_scan_locked(slot, None, true).await.map(drop);
+            drop(op);
+            return result;
+        };
+        let checked_in = started.elapsed();
+        drop(op);
+        let changed = stale.dirs.len();
+        self.apply_dirs(stale.dirs, RefreshMode::Shallow, true)
+            .await?;
+        slot.state.write().reconciles += 1;
+        log::info!(
+            "reconciled {}: {} directories checked in {:.2?}, {} re-listed, in {:.2?} overall",
+            slot.root.display(),
+            stale.checked,
+            checked_in,
+            changed,
+            started.elapsed()
+        );
+        Ok(())
     }
 
     /// `true` for paths inside bclean's own data, cache, or runtime directories, whose
@@ -1352,10 +1461,13 @@ impl Engine {
         let deep = matches!(mode, RefreshMode::Deep { .. });
         // Subtree rescans take seconds, so they work on a copy and readers (the dashboard)
         // keep the current tree meanwhile. Shallow reconciles take milliseconds, and copying a
-        // large tree for each would cost more than they do: they take the tree itself.
+        // large tree for each would cost more than they do: they take the tree itself, unless
+        // there are enough directories to re-list (a reconcile after lost history) that the
+        // listings would keep readers waiting longer than the copy takes.
+        let copy = deep || dirs.len() > SHALLOW_IN_PLACE_DIRS;
         let tree = {
             let mut state = slot.state.write();
-            if deep {
+            if copy {
                 state.tree.clone()
             } else {
                 state.tree.take()
@@ -2239,6 +2351,7 @@ impl Engine {
                         .map_or(0, |t| t.size(NodeId::ROOT, SizeMode::Allocated)),
                     full_scans: state.full_scans,
                     refreshes: state.refreshes,
+                    reconciles: state.reconciles,
                 }
             })
             .collect()

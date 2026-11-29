@@ -634,6 +634,7 @@ fn print_daemon_status(status: &DaemonStatus) {
         ("GEN", Align::Right),
         ("FULL SCANS", Align::Right),
         ("REFRESHES", Align::Right),
+        ("RECONCILES", Align::Right),
         ("SCANNED", Align::Left),
         ("STATE", Align::Left),
     ]);
@@ -645,6 +646,7 @@ fn print_daemon_status(status: &DaemonStatus) {
             r.generation.to_string(),
             r.full_scans.to_string(),
             r.refreshes.to_string(),
+            r.reconciles.to_string(),
             r.scanned_at
                 .map_or_else(|| "never".to_owned(), |t| ago(t, now)),
             r.progress.map_or_else(

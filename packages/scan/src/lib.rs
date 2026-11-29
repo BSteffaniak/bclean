@@ -225,6 +225,17 @@ pub fn scan_subtree(
     scan(&options.with_root(dir), oracle, progress)
 }
 
+/// Kind and modification time (Unix seconds) of `path` itself, without following symlinks,
+/// as a scan records them. One `lstat`: used to find directories whose entries changed
+/// without listing them.
+///
+/// # Errors
+///
+/// * If `path` cannot be stat'ed (for example because it no longer exists)
+pub fn entry_mtime(path: &Path) -> io::Result<(bclean_tree::EntryKind, i64)> {
+    backend::entry_mtime(path)
+}
+
 /// Lists `dir` alone: a tree of `dir` and its direct entries, without reading any
 /// subdirectory.
 ///

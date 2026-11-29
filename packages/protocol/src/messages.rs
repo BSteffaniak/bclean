@@ -234,6 +234,10 @@ pub struct RootStatus {
     /// Incremental (watcher-driven) refreshes applied since the daemon started.
     #[serde(default)]
     pub refreshes: u64,
+    /// Passes reconciling lost change history (re-listing only directories whose modification
+    /// time changed) since the daemon started.
+    #[serde(default)]
+    pub reconciles: u64,
 }
 
 /// Scan progress counters.

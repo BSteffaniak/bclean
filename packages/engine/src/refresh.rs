@@ -399,6 +399,142 @@ fn refresh_deep(
     })
 }
 
+/// Directories (summarized ones included) under `starts` whose entries may have changed
+/// without an event saying so, for [`refresh_dirs`] in [`RefreshMode::Shallow`]: the
+/// directories a complete rescan would have found changed, at the cost of one `lstat` per
+/// directory instead of re-listing every one.
+///
+/// A directory's modification time changes whenever an entry is added, removed, or renamed
+/// in it, so after event history was lost only directories whose time differs from the tree's
+/// (or is at or after `since`, which covers changes within the same second as the tree's
+/// listing) need re-listing; their parents' listings pick up new, removed, and replaced
+/// subdirectories. A summarized directory records the newest time in its subtree, so it is
+/// re-measured only when its own time is newer than that.
+///
+/// Not covered: files rewritten in place inside directories whose entries did not change
+/// (their size changes without touching the directory), and changes deep inside summarized
+/// directories. Callers fall back to a complete rescan now and then for those.
+///
+/// Paths in `skip` (nested roots that reconcile themselves) and directories that are
+/// excluded or on another filesystem are not checked. Checks run on `threads` threads, at
+/// background priority when `background` is set.
+///
+/// Returns `None` when the root itself is gone or no longer a directory (a full rescan).
+#[must_use]
+pub fn stale_dirs(
+    tree: &Tree,
+    starts: &[PathBuf],
+    since: i64,
+    skip: &[PathBuf],
+    threads: usize,
+    background: bool,
+) -> Option<StaleDirs> {
+    let root = tree.root_path();
+    let skip: BTreeSet<NodeId> = skip
+        .iter()
+        .filter(|p| p.as_path() != root)
+        .filter_map(|p| tree.find(p))
+        .collect();
+    let mut candidates: Vec<NodeId> = Vec::new();
+    let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+    for start in starts {
+        let Some((node, _rest)) = tree.find_nearest(start) else {
+            continue;
+        };
+        let node = if tree.kind(node) == EntryKind::Dir {
+            node
+        } else {
+            tree.parent(node).unwrap_or(NodeId::ROOT)
+        };
+        let mut stack = vec![node];
+        while let Some(dir) = stack.pop() {
+            if skip.contains(&dir)
+                || !seen.insert(dir)
+                || tree
+                    .flags(dir)
+                    .intersects(NodeFlags::EXCLUDED.union(NodeFlags::OTHER_FS))
+            {
+                continue;
+            }
+            candidates.push(dir);
+            stack.extend(
+                tree.children(dir)
+                    .filter(|c| tree.kind(*c) == EntryKind::Dir),
+            );
+        }
+    }
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let root_gone = std::sync::atomic::AtomicBool::new(false);
+    let threads = threads.clamp(1, candidates.len().max(1));
+    let mut stale: Vec<NodeId> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let _priority = bclean_scan::Background::enter_if(background);
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&dir) = candidates.get(i) else {
+                            break;
+                        };
+                        let info = tree.info(dir);
+                        let path = tree.path(dir);
+                        if dir == NodeId::ROOT {
+                            // Roots may be symlinks (`/tmp`); one listing settles it.
+                            if path.is_dir() {
+                                out.push(dir);
+                            } else {
+                                root_gone.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        match bclean_scan::entry_mtime(&path) {
+                            Ok((EntryKind::Dir, mtime)) => {
+                                let changed = if info.flags.contains(NodeFlags::SUMMARIZED) {
+                                    mtime > info.mtime
+                                } else {
+                                    mtime != info.mtime
+                                };
+                                if changed || mtime >= since {
+                                    out.push(dir);
+                                }
+                            }
+                            // Gone or replaced: its parent's listing drops or swaps it.
+                            Ok(_) | Err(_) => out.extend(tree.parent(dir)),
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_default())
+            .collect()
+    });
+    if root_gone.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    stale.sort_unstable();
+    stale.dedup();
+    let mut dirs: Vec<PathBuf> = stale.into_iter().map(|n| tree.path(n)).collect();
+    dirs.sort();
+    Some(StaleDirs {
+        checked: candidates.len(),
+        dirs,
+    })
+}
+
+/// What [`stale_dirs`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleDirs {
+    /// Directories checked.
+    pub checked: usize,
+    /// Directories to re-list (or re-measure, when summarized), in path order.
+    pub dirs: Vec<PathBuf>,
+}
+
 type Done = Option<(PathBuf, Option<Box<Tree>>)>;
 
 /// Rescans `node` (climbing to the parent while it no longer exists). `None` = full rescan.
@@ -643,6 +779,42 @@ fn remove_under<V>(map: &mut BTreeMap<PathBuf, V>, start: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Times [`stale_dirs`] over a real snapshot (read-only):
+    /// `BCLEAN_BENCH_SNAPSHOT=<file.snap> cargo test -p bclean_engine --release -- --ignored
+    /// --nocapture bench_stale_dirs`
+    #[test]
+    #[ignore = "benchmark; needs BCLEAN_BENCH_SNAPSHOT"]
+    fn bench_stale_dirs() {
+        let Some(path) = std::env::var_os("BCLEAN_BENCH_SNAPSHOT") else {
+            return;
+        };
+        let tree = bclean_index::snapshot::read(Path::new(&path), None)
+            .unwrap()
+            .tree;
+        let root = tree.root_path().to_path_buf();
+        let threads = ScanOptions::new(&root).effective_threads();
+        let since = unix_now() - 300;
+        for background in [false, true] {
+            let started = Instant::now();
+            let stale = stale_dirs(
+                &tree,
+                std::slice::from_ref(&root),
+                since,
+                &[],
+                threads,
+                background,
+            )
+            .unwrap();
+            println!(
+                "{} (background: {background}): {} dirs checked, {} stale, in {:.2?}",
+                root.display(),
+                stale.checked,
+                stale.dirs.len(),
+                started.elapsed()
+            );
+        }
+    }
 
     #[test]
     fn remove_under_takes_exactly_the_subtree() {

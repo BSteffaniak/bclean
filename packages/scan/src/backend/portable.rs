@@ -57,6 +57,19 @@ pub fn root_stat(md: &Metadata) -> RootStat {
     }
 }
 
+/// Kind and modification time of `path` itself (symlinks are not followed), converted as
+/// listings convert them.
+///
+/// # Errors
+///
+/// * If `path` cannot be stat'ed
+pub fn entry_mtime(path: &Path) -> io::Result<(EntryKind, i64)> {
+    let md = fs::symlink_metadata(path)?;
+    let mut e = RawEntry::new(kind_of(md.file_type()));
+    fill(&md, &mut e);
+    Ok((e.kind, e.mtime))
+}
+
 /// Lists `dir` with `std::fs`.
 ///
 /// # Errors

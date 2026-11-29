@@ -82,8 +82,19 @@ alarms, and can auto-clean).
 - Change events name directories whose *own entries* changed. Each is reconciled shallowly:
   re-list that one directory, update changed entries, drop removed ones, and scan only new
   subdirectories. Unchanged subtrees are never read, so a dotfile saved in `~` costs one
-  directory listing, not a rescan of the home directory. Subtree rescans happen only when the
-  event history is incomplete (dropped events, FSEvents `MustScanSubDirs`, root moved).
+  directory listing, not a rescan of the home directory.
+- When event history is incomplete (dropped events, FSEvents `MustScanSubDirs`, root moved),
+  the affected subtrees are *reconciled*: one `lstat` per directory (in parallel, at
+  background priority) finds those whose modification time differs from the tree's, or falls
+  within 5 minutes of the loss, and only those are re-listed as above, in every root covering
+  them. A directory's time changes with every entry added, removed, or renamed in it, so this
+  finds what a complete rescan would, for a home directory of 1M directories in seconds
+  instead of a 30-second scan of 4.5M files on every core. It cannot see files rewritten in
+  place (their directory's time does not change) or changes deep inside summarized
+  directories, so once a root's last complete scan is older than
+  `monitor.full_rescan_interval` (default 1d), lost history is answered with a complete
+  rescan instead. A loss above a nested root (`/Users` around `~`) is handed to that root;
+  every root reconciles only what no root inside it covers.
 - A change inside nested roots (`~` inside `/`) is reconciled in every loaded root whose tree
   covers it, deepest first, so browsing the outer root is as current as browsing the inner
   one. Outer roots skip paths on another filesystem or excluded from their scan. Subtree
@@ -91,7 +102,8 @@ alarms, and can auto-clean).
   subtrees and their classifications from it, in order, instead of rescanning them.
 - Subtree rescans and those copies work on a copy of the tree, so readers (the dashboard) keep
   the current one meanwhile; shallow reconciles (milliseconds) take the tree itself, and the
-  dashboard waits up to a second for it to come back.
+  dashboard waits up to a second for it to come back. Shallow refreshes of more than 256
+  directories (after a reconcile) work on a copy too.
 - Clients reload the browsed tree on `TREE_UPDATED`, latest snapshot only, pausing three times
   as long as the last reload took; the daemon likewise spaces each root's snapshot saves for
   clients by three times the last save's duration. Clients index the classifications against
@@ -99,10 +111,11 @@ alarms, and can auto-clean).
   thousands of classifications) costs the UI thread nothing. Resolving many paths indexes the
   children of wide directories (`/nix/store`) by name once (`PathFinder`) instead of scanning
   them per lookup.
-- Those rescans are budgeted per root (`monitor.rescan_budget_percent`, default 5% of wall
-  time): after a rescan taking `T`, the next waits `T × 19`, and requests arriving meanwhile
-  are merged. Under heavy filesystem load FSEvents can lose history for a whole root every few
-  seconds; unbudgeted, each loss cost a full home-directory scan on every core, back to back.
+- Those reconciles (and complete rescans) are budgeted per root
+  (`monitor.rescan_budget_percent`, default 5% of wall time): after a pass taking `T`, the
+  next waits `T × 19`, and requests arriving meanwhile are merged. Under heavy filesystem load
+  FSEvents can lose history for a whole root every few seconds; unbudgeted, each loss cost a
+  full home-directory scan on every core, back to back.
 - The FSEvents callback queue runs at user-initiated QoS although the daemon is a background
   process: under a build on every core, a starved queue made fseventsd drop events
   (`UserDropped`), each costing a pass over the root. The callback only hands paths to a
@@ -157,12 +170,12 @@ alarms, and can auto-clean).
 - The daemon runs at background CPU priority (nice 10, below-normal on Windows), whether
   installed as a service or spawned by a client (`daemon.background_priority`, default on).
   Disk I/O is not throttled process-wide, because user-requested deletions run in the daemon.
-  Watcher-driven work (change batches, lost-history rescans, re-measurements) runs on threads
-  moved to the background band (`bclean_scan::priority`: `PRIO_DARWIN_BG` on macOS, which
-  also means efficiency cores and throttled I/O; background mode on Windows; `SCHED_BATCH`
-  on Linux): nice barely matters on macOS, where scheduling follows the thread's QoS.
-- `bclean status` shows full scans and incremental refreshes per root since the daemon
-  started: after the initial scan, full scans should stay flat while refreshes climb.
+  Watcher-driven work (change batches, reconciles, re-measurements) runs on threads moved to
+  the background band (`bclean_scan::priority`: `PRIO_DARWIN_BG` on macOS, which also means
+  efficiency cores and throttled I/O; background mode on Windows; `SCHED_BATCH` on Linux):
+  nice barely matters on macOS, where scheduling follows the thread's QoS.
+- `bclean status` shows full scans, incremental refreshes, and reconciles per root since the
+  daemon started: after the initial scan, full scans should stay flat while refreshes climb.
 
 ## Configuration
 

@@ -129,6 +129,15 @@ pub struct RootStat {
     pub dev: u64,
 }
 
+/// Kind and modification time of `path` itself, without following symlinks.
+///
+/// # Errors
+///
+/// * If `path` cannot be stat'ed
+pub fn entry_mtime(path: &Path) -> io::Result<(bclean_tree::EntryKind, i64)> {
+    portable::entry_mtime(path)
+}
+
 /// Stats the scan root, following symlinks.
 ///
 /// # Errors

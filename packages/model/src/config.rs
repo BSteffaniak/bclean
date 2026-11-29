@@ -772,11 +772,18 @@ pub struct MonitorConfig {
     /// `target`, ...) while changes keep arriving inside it, for example during a build.
     /// Expensive re-measurements wait longer, within `rescan_budget_percent` of wall time.
     pub summary_refresh_interval: DurationSpec,
-    /// Share of wall time (1-100) that rescans forced by lost change history may take, per
-    /// root (re-measurements of summarized directories are held to the same share). After a rescan that took `T`, the next waits `T × (100 / percent − 1)`, so a
-    /// 15s home-directory rescan at the default 5% runs at most every ~5 minutes however
-    /// often the watcher loses events. Explicit rescans are not limited.
+    /// Share of wall time (1-100) that work forced by lost change history may take, per root
+    /// (re-measurements of summarized directories are held to the same share). After a pass
+    /// that took `T`, the next waits `T × (100 / percent − 1)`, so a 15s home-directory
+    /// rescan at the default 5% runs at most every ~5 minutes however often the watcher loses
+    /// events. Explicit rescans are not limited.
     pub rescan_budget_percent: u8,
+    /// How old a root's last complete scan may get before lost change history is answered
+    /// with a complete rescan instead of a reconcile. A reconcile re-lists only directories
+    /// whose modification time changed (one `lstat` per directory), so it misses files
+    /// rewritten in place in directories whose entries did not change; this bounds how long
+    /// such a miss can last.
+    pub full_rescan_interval: DurationSpec,
 }
 
 impl Default for MonitorConfig {
@@ -794,6 +801,7 @@ impl Default for MonitorConfig {
             persist_interval: DurationSpec(std::time::Duration::from_mins(5)),
             summary_refresh_interval: DurationSpec(std::time::Duration::from_mins(5)),
             rescan_budget_percent: 5,
+            full_rescan_interval: DurationSpec::days(1),
         }
     }
 }
