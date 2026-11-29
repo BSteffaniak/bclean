@@ -104,9 +104,12 @@ alarms, and can auto-clean).
   the current one meanwhile; shallow reconciles (milliseconds) take the tree itself, and the
   dashboard waits up to a second for it to come back. Shallow refreshes of more than 256
   directories (after a reconcile) work on a copy too.
-- Clients reload the browsed tree on `TREE_UPDATED`, latest snapshot only, pausing three times
-  as long as the last reload took; the daemon likewise spaces each root's snapshot saves for
-  clients by three times the last save's duration. Clients index the classifications against
+- `TREE_UPDATED` goes to subscribers at most once a second per root and does not save the
+  snapshot; a client that wants the tree asks for `SNAPSHOT`, which saves it first. Saving
+  every changed root for subscribers rewrote `/` and `~` (hundreds of megabytes, fsynced)
+  every few seconds while anything under `~` changed, though a client browses one root at
+  most. Clients reload the browsed tree on `TREE_UPDATED`, latest snapshot only, pausing five
+  times as long as the last reload (save included) took. Clients index the classifications against
   the new tree on a worker thread and hand the UI both at once, so a reload of `/` (tens of
   thousands of classifications) costs the UI thread nothing. Resolving many paths indexes the
   children of wide directories (`/nix/store`) by name once (`PathFinder`) instead of scanning
@@ -125,10 +128,9 @@ alarms, and can auto-clean).
   takes more than `monitor.rescan_budget_percent` of wall time.
 - bclean's own data, cache, and runtime directories are ignored by the watcher, so its snapshot
   and database writes never feed back into the index.
-- Incremental updates are saved when an IPC client needs the snapshot file (a request, or a
-  `TREE_UPDATED` event to a subscriber, at most once a second) and otherwise after
-  `monitor.persist_interval` (default 5m) and at shutdown. The watch cursor is saved with the
-  snapshot, so unsaved changes are replayed after a crash.
+- Incremental updates are saved when an IPC client needs the snapshot file (a request) and
+  otherwise after `monitor.persist_interval` (default 5m) and at shutdown. The watch cursor is
+  saved with the snapshot, so unsaved changes are replayed after a crash.
 - History rollups (every `monitor.history_interval`, down to `monitor.history_depth`) skip
   directories under 1 MiB (the root is always recorded): they were ~96% of the rows. Rollups
   older than two days are thinned to one per root per day. The history database has one

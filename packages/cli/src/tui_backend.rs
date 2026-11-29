@@ -659,8 +659,9 @@ async fn load_snapshot(snapshot: SnapshotRef, path: PathBuf) -> anyhow::Result<A
 }
 
 /// After a reload that took `T`, the next one waits `T × RELOAD_IDLE_FACTOR`, so reloading
-/// takes at most a quarter of the time.
-const RELOAD_IDLE_FACTOR: u32 = 3;
+/// (the daemon saving the snapshot, then this process reading it) takes at most a sixth of
+/// the time.
+const RELOAD_IDLE_FACTOR: u32 = 5;
 
 /// Reloads the browsed tree after each `TREE_UPDATED`, latest snapshot first and only.
 ///
@@ -692,6 +693,16 @@ async fn reload_trees(
         let started = Instant::now();
         let result = async {
             let mut client = Client::connect(&options).await?;
+            // `TREE_UPDATED` does not save the snapshot; asking for it does.
+            let snapshot = match client
+                .request(Request::Snapshot {
+                    root: snapshot.root.clone(),
+                })
+                .await?
+            {
+                Response::Snapshot(saved) => saved,
+                _ => snapshot,
+            };
             push_tree_and_classes(&mut client, &sink, snapshot, &path).await
         }
         .await;

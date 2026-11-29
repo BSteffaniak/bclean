@@ -371,7 +371,10 @@ pub enum Event {
         /// Counters.
         progress: ScanProgressInfo,
     },
-    /// A root's tree changed; reload the snapshot.
+    /// A root's tree changed (sent at most about once a second per root). The file the
+    /// reference names may predate the change: request [`Request::Snapshot`] for that root to
+    /// have it saved first. Saving every changed root for every update cost the daemon a
+    /// rewrite of hundreds of megabytes every few seconds, mostly for roots nobody browsed.
     TreeUpdated(SnapshotRef),
     /// New volume samples.
     Volumes {
