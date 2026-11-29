@@ -112,6 +112,12 @@ alarms, and can auto-clean).
   `TREE_UPDATED` event to a subscriber, at most once a second) and otherwise after
   `monitor.persist_interval` (default 5m) and at shutdown. The watch cursor is saved with the
   snapshot, so unsaved changes are replayed after a crash.
+- History rollups (every `monitor.history_interval`, down to `monitor.history_depth`) skip
+  directories under 1 MiB (the root is always recorded): they were ~96% of the rows. Rollups
+  older than two days are thinned to one per root per day. The history database has one
+  connection, and every operation waits its turn on an async lock: `switchy_database` fails
+  an operation at once (`Database is busy`) while another holds the connection, which lost
+  volume samples during every rollup.
 - After any action, measure actual freed space via volume stats (APFS clones/snapshots make
   estimates fuzzy). Cleaned items' parents are reconciled, and items an action leaves in place
   (a trimmed `target/`) are rescanned, since their parent's listing does not look inside them.

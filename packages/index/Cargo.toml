@@ -25,6 +25,7 @@ log = { workspace = true }
 switchy_database = { workspace = true }
 switchy_database_connection = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["sync"] }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]

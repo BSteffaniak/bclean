@@ -20,6 +20,20 @@
 //! paths) is maintained by this module rather than by foreign keys.
 //!
 //! Sizes are stored as SQLite `INTEGER` (i64) and saturate at `i64::MAX`.
+//!
+//! # Volume
+//!
+//! Rollups skip directories below [`ROLLUP_MIN_ALLOCATED`] (the root is always recorded): in a
+//! home directory they are ~96% of the directories at depth 4 and never matter for growth.
+//! Rollups older than [`ROLLUP_FULL_RESOLUTION`] are thinned to one per root per day (see
+//! [`History::prune_retention`]). Hourly rollups of every small directory for 90 days grew the
+//! database past a gigabyte, and pruning it held the only connection for minutes.
+//!
+//! # Concurrency
+//!
+//! The database has a single connection, and `switchy_database` fails an operation at once
+//! with `Database is busy` while another holds it. Every public method therefore waits for
+//! its turn on an async lock: volume samples taken during an hourly rollup used to be lost.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -28,7 +42,9 @@ use std::time::Duration;
 
 use bclean_model::VolumeStats;
 use bclean_tree::{EntryKind, NodeId, Tree};
-use switchy_database::query::{FilterableQuery as _, SortDirection, identifier, where_in};
+use switchy_database::query::{
+    FilterableQuery as _, SortDirection, identifier, where_in, where_not_in,
+};
 use switchy_database::schema::{Column, DataType, create_index, create_table};
 use switchy_database::{Database, DatabaseValue, Row, SqliteJournalMode};
 use switchy_database_connection::{SqliteAccess, SqliteOpenOptions, open_sqlite_rusqlite};
@@ -42,6 +58,16 @@ pub const SCHEMA_VERSION: i64 = 1;
 const IN_CHUNK: usize = 500;
 /// Size rows buffered before they are written.
 const SIZE_BATCH: usize = 2_000;
+
+/// Directories with fewer allocated bytes than this are left out of rollups (the root is always
+/// recorded). A directory growing past it counts from zero in [`History::top_growth`].
+pub const ROLLUP_MIN_ALLOCATED: u64 = 1 << 20;
+
+/// Rollups younger than this keep their full (hourly) resolution; older ones are thinned to
+/// one per root per day by [`History::prune_retention`].
+pub const ROLLUP_FULL_RESOLUTION: Duration = Duration::from_hours(48);
+
+const DAY_SECS: i64 = 86_400;
 
 /// Errors from the history database.
 #[derive(Debug, thiserror::Error)]
@@ -136,13 +162,15 @@ impl TimeToFull {
     }
 }
 
-/// Rows removed by [`History::prune`].
+/// Rows removed by [`History::prune`] and [`History::prune_retention`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneStats {
     /// Volume samples removed.
     pub volume_samples: usize,
-    /// Rollups removed (with all their sizes).
+    /// Rollups removed (with all their sizes), expired or thinned.
     pub rollups: usize,
+    /// Size rows of directories below the recording threshold removed from older rollups.
+    pub small_sizes: usize,
     /// Orphaned path rows removed.
     pub paths: usize,
 }
@@ -190,6 +218,12 @@ pub fn estimate_time_to_full(samples: &[VolumeStats]) -> Option<TimeToFull> {
 #[derive(Debug)]
 pub struct History {
     db: Box<dyn Database>,
+    /// Serializes operations on the single connection (see the module docs).
+    lock: tokio::sync::Mutex<()>,
+    /// See [`ROLLUP_MIN_ALLOCATED`].
+    min_allocated: u64,
+    /// Whether rows below `min_allocated` recorded by older versions were removed this run.
+    compacted: std::sync::atomic::AtomicBool,
 }
 
 impl History {
@@ -224,7 +258,20 @@ impl History {
     /// * [`HistoryError::FutureSchema`] if the database was written by a newer version
     pub async fn from_database(db: Box<dyn Database>) -> Result<Self, HistoryError> {
         migrate(&*db).await?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            lock: tokio::sync::Mutex::new(()),
+            min_allocated: ROLLUP_MIN_ALLOCATED,
+            compacted: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Records directories down to `bytes` allocated in rollups instead of
+    /// [`ROLLUP_MIN_ALLOCATED`] (0 records every directory).
+    #[must_use]
+    pub const fn with_min_rollup_allocated(mut self, bytes: u64) -> Self {
+        self.min_allocated = bytes;
+        self
     }
 
     /// The underlying connection.
@@ -239,6 +286,7 @@ impl History {
     ///
     /// * [`HistoryError::Database`] if the contract row cannot be read
     pub async fn schema_version(&self) -> Result<i64, HistoryError> {
+        let _turn = self.lock.lock().await;
         schema_version(&*self.db).await
     }
 
@@ -248,6 +296,7 @@ impl History {
     ///
     /// * [`HistoryError::Database`] if a write fails
     pub async fn record_volumes(&self, samples: &[VolumeStats]) -> Result<(), HistoryError> {
+        let _turn = self.lock.lock().await;
         let tx = self.db.begin_transaction().await?;
         for s in samples {
             let row = tx
@@ -289,6 +338,7 @@ impl History {
     ///
     /// * [`HistoryError::Database`] if the query fails
     pub async fn volumes(&self) -> Result<Vec<String>, HistoryError> {
+        let _turn = self.lock.lock().await;
         let rows = self
             .db
             .select("volumes")
@@ -309,6 +359,7 @@ impl History {
         mount_point: &str,
         since: i64,
     ) -> Result<Vec<VolumeStats>, HistoryError> {
+        let _turn = self.lock.lock().await;
         let Some(volume) = self
             .db
             .select("volumes")
@@ -338,6 +389,7 @@ impl History {
     ///
     /// * [`HistoryError::Database`] if a query fails
     pub async fn latest_volumes(&self) -> Result<Vec<VolumeStats>, HistoryError> {
+        let _turn = self.lock.lock().await;
         let volumes = self
             .db
             .select("volumes")
@@ -381,7 +433,9 @@ impl History {
     }
 
     /// Records the sizes of every directory of `tree` at depth `<= max_depth` (the root is depth
-    /// 0) as one rollup at time `at`, in one transaction. Returns the rollup id.
+    /// 0) as one rollup at time `at`, in one transaction. Directories below
+    /// [`ROLLUP_MIN_ALLOCATED`] (and so everything inside them) are skipped; the root is always
+    /// recorded. Returns the rollup id.
     ///
     /// # Errors
     ///
@@ -392,6 +446,7 @@ impl History {
         at: i64,
         max_depth: usize,
     ) -> Result<i64, HistoryError> {
+        let _turn = self.lock.lock().await;
         let tx = self.db.begin_transaction().await?;
         let db: &dyn Database = &*tx;
         let root_id = path_get_or_insert(
@@ -424,7 +479,9 @@ impl History {
             }
             if depth < max_depth {
                 for child in tree.children(node) {
-                    if tree.kind(child) == EntryKind::Dir {
+                    if tree.kind(child) == EntryKind::Dir
+                        && tree.info(child).total_allocated >= self.min_allocated
+                    {
                         let name = encode_name(&os_to_bytes(tree.name(child)));
                         let id = path_get_or_insert(db, path_id, &name).await?;
                         stack.push((child, id, depth + 1));
@@ -448,6 +505,7 @@ impl History {
         path: &Path,
         since: i64,
     ) -> Result<Vec<SizePoint>, HistoryError> {
+        let _turn = self.lock.lock().await;
         let Some(id) = self.path_id(path).await? else {
             return Ok(Vec::new());
         };
@@ -496,6 +554,7 @@ impl History {
         since: i64,
         limit: usize,
     ) -> Result<Vec<DirGrowth>, HistoryError> {
+        let _turn = self.lock.lock().await;
         let Some(root_id) = self.path_id(root).await? else {
             return Ok(Vec::new());
         };
@@ -573,89 +632,25 @@ impl History {
     ///
     /// * [`HistoryError::Database`] if a query or delete fails
     pub async fn prune(&self, before: i64) -> Result<PruneStats, HistoryError> {
+        let _turn = self.lock.lock().await;
         let tx = self.db.begin_transaction().await?;
         let db: &dyn Database = &*tx;
-        let volume_samples = count(
-            db.exec_delete_count(&db.delete("volume_samples").where_lt("at", before))
-                .await?,
-        );
-
-        let old = db
-            .select("rollups")
-            .columns(&["id"])
-            .where_lt("at", before)
-            .execute(db)
-            .await?;
-        let old: Vec<i64> = old.iter().map(|r| int(r, "id")).collect::<Result<_, _>>()?;
-        for chunk in old.chunks(IN_CHUNK) {
-            db.exec_delete_count(
-                &db.delete("rollup_sizes")
-                    .filter(Box::new(where_in("rollup_id", chunk.to_vec()))),
-            )
-            .await?;
-        }
-        let rollups = count(
-            db.exec_delete_count(&db.delete("rollups").where_lt("at", before))
-                .await?,
-        );
-
-        // Keep every referenced path and its ancestors; delete the rest.
-        let mut referenced: BTreeSet<i64> = BTreeSet::new();
-        for row in db
-            .select("rollup_sizes")
-            .columns(&["path_id"])
-            .distinct()
-            .execute(db)
-            .await?
-        {
-            referenced.insert(int(&row, "path_id")?);
-        }
-        for row in db
-            .select("rollups")
-            .columns(&["root_id"])
-            .distinct()
-            .execute(db)
-            .await?
-        {
-            referenced.insert(int(&row, "root_id")?);
-        }
-        let mut parents = BTreeMap::new();
-        for row in db
-            .select("paths")
-            .columns(&["id", "parent_id"])
-            .execute(db)
-            .await?
-        {
-            parents.insert(int(&row, "id")?, int(&row, "parent_id")?);
-        }
-        let mut keep = BTreeSet::new();
-        for id in referenced {
-            let mut cur = id;
-            while cur != 0 && keep.insert(cur) {
-                cur = parents.get(&cur).copied().unwrap_or(0);
-            }
-        }
-        let orphans: Vec<i64> = parents
-            .keys()
-            .copied()
-            .filter(|id| !keep.contains(id))
-            .collect();
-        for chunk in orphans.chunks(IN_CHUNK) {
-            db.exec_delete_count(
-                &db.delete("paths")
-                    .filter(Box::new(where_in("id", chunk.to_vec()))),
-            )
-            .await?;
+        let mut stats = expire(db, before).await?;
+        if stats.rollups > 0 {
+            stats.paths = collect_paths(db).await?;
         }
         tx.commit().await?;
-        Ok(PruneStats {
-            volume_samples,
-            rollups,
-            paths: orphans.len(),
-        })
+        Ok(stats)
     }
 
-    /// Prunes everything older than `retention` before `now` (Unix seconds).
+    /// Applies the retention policy at `now` (Unix seconds), in one transaction:
+    ///
+    /// * deletes samples and rollups older than `retention`
+    /// * thins rollups older than [`ROLLUP_FULL_RESOLUTION`] to the latest one per root per
+    ///   (UTC) day
+    /// * once per process, removes size rows below the recording threshold that older
+    ///   versions recorded
+    /// * garbage-collects path rows no longer referenced, when rows were removed
     ///
     /// # Errors
     ///
@@ -665,8 +660,27 @@ impl History {
         retention: Duration,
         now: i64,
     ) -> Result<PruneStats, HistoryError> {
+        use std::sync::atomic::Ordering;
+
         let secs = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
-        self.prune(now.saturating_sub(secs)).await
+        let full = i64::try_from(ROLLUP_FULL_RESOLUTION.as_secs()).unwrap_or(i64::MAX);
+        let _turn = self.lock.lock().await;
+        let tx = self.db.begin_transaction().await?;
+        let db: &dyn Database = &*tx;
+        let mut stats = expire(db, now.saturating_sub(secs)).await?;
+        stats.rollups += thin(db, now.saturating_sub(full)).await?;
+        let compact = !self.compacted.load(Ordering::Relaxed);
+        if compact {
+            stats.small_sizes = drop_small_sizes(db, self.min_allocated).await?;
+        }
+        if stats.rollups > 0 || stats.small_sizes > 0 {
+            stats.paths = collect_paths(db).await?;
+        }
+        tx.commit().await?;
+        if compact {
+            self.compacted.store(true, Ordering::Relaxed);
+        }
+        Ok(stats)
     }
 
     /// Resolves the path-table id of `path`, preferring the longest recorded root that
@@ -810,6 +824,148 @@ impl History {
         }
         Ok(out)
     }
+}
+
+/// Deletes the size rows and rows of the given rollups.
+async fn delete_rollups(db: &dyn Database, ids: &[i64]) -> Result<usize, HistoryError> {
+    let mut deleted = 0;
+    for chunk in ids.chunks(IN_CHUNK) {
+        db.exec_delete_count(
+            &db.delete("rollup_sizes")
+                .filter(Box::new(where_in("rollup_id", chunk.to_vec()))),
+        )
+        .await?;
+        deleted += count(
+            db.exec_delete_count(
+                &db.delete("rollups")
+                    .filter(Box::new(where_in("id", chunk.to_vec()))),
+            )
+            .await?,
+        );
+    }
+    Ok(deleted)
+}
+
+/// Deletes samples and rollups older than `before`. `paths` is left at 0.
+async fn expire(db: &dyn Database, before: i64) -> Result<PruneStats, HistoryError> {
+    let volume_samples = count(
+        db.exec_delete_count(&db.delete("volume_samples").where_lt("at", before))
+            .await?,
+    );
+    let old = db
+        .select("rollups")
+        .columns(&["id"])
+        .where_lt("at", before)
+        .execute(db)
+        .await?;
+    let old: Vec<i64> = old.iter().map(|r| int(r, "id")).collect::<Result<_, _>>()?;
+    Ok(PruneStats {
+        volume_samples,
+        rollups: delete_rollups(db, &old).await?,
+        ..PruneStats::default()
+    })
+}
+
+/// Keeps only the latest rollup per root per (UTC) day among rollups older than `before`.
+/// Returns the number of rollups deleted.
+async fn thin(db: &dyn Database, before: i64) -> Result<usize, HistoryError> {
+    let rows = db
+        .select("rollups")
+        .columns(&["id", "root_id", "at"])
+        .where_lt("at", before)
+        .execute(db)
+        .await?;
+    let mut latest: BTreeMap<(i64, i64), (i64, i64)> = BTreeMap::new();
+    let mut doomed = Vec::new();
+    for row in &rows {
+        let (id, root, at) = (int(row, "id")?, int(row, "root_id")?, int(row, "at")?);
+        let day = (root, at.div_euclid(DAY_SECS));
+        match latest.get_mut(&day) {
+            Some(kept) if (kept.1, kept.0) >= (at, id) => doomed.push(id),
+            Some(kept) => doomed.push(std::mem::replace(kept, (id, at)).0),
+            None => {
+                latest.insert(day, (id, at));
+            }
+        }
+    }
+    delete_rollups(db, &doomed).await
+}
+
+/// Deletes size rows below `min_allocated`, except those of rollup roots.
+async fn drop_small_sizes(db: &dyn Database, min_allocated: u64) -> Result<usize, HistoryError> {
+    if min_allocated == 0 {
+        return Ok(0);
+    }
+    let roots = db
+        .select("rollups")
+        .columns(&["root_id"])
+        .distinct()
+        .execute(db)
+        .await?;
+    let roots: Vec<i64> = roots
+        .iter()
+        .map(|r| int(r, "root_id"))
+        .collect::<Result<_, _>>()?;
+    let mut delete = db
+        .delete("rollup_sizes")
+        .where_lt("allocated", to_sql(min_allocated));
+    if !roots.is_empty() {
+        delete = delete.filter(Box::new(where_not_in("path_id", roots)));
+    }
+    Ok(count(db.exec_delete_count(&delete).await?))
+}
+
+/// Deletes path rows that no rollup references (keeping ancestors of referenced ones).
+/// Returns the number deleted.
+async fn collect_paths(db: &dyn Database) -> Result<usize, HistoryError> {
+    let mut referenced: BTreeSet<i64> = BTreeSet::new();
+    for row in db
+        .select("rollup_sizes")
+        .columns(&["path_id"])
+        .distinct()
+        .execute(db)
+        .await?
+    {
+        referenced.insert(int(&row, "path_id")?);
+    }
+    for row in db
+        .select("rollups")
+        .columns(&["root_id"])
+        .distinct()
+        .execute(db)
+        .await?
+    {
+        referenced.insert(int(&row, "root_id")?);
+    }
+    let mut parents = BTreeMap::new();
+    for row in db
+        .select("paths")
+        .columns(&["id", "parent_id"])
+        .execute(db)
+        .await?
+    {
+        parents.insert(int(&row, "id")?, int(&row, "parent_id")?);
+    }
+    let mut keep = BTreeSet::new();
+    for id in referenced {
+        let mut cur = id;
+        while cur != 0 && keep.insert(cur) {
+            cur = parents.get(&cur).copied().unwrap_or(0);
+        }
+    }
+    let orphans: Vec<i64> = parents
+        .keys()
+        .copied()
+        .filter(|id| !keep.contains(id))
+        .collect();
+    for chunk in orphans.chunks(IN_CHUNK) {
+        db.exec_delete_count(
+            &db.delete("paths")
+                .filter(Box::new(where_in("id", chunk.to_vec()))),
+        )
+        .await?;
+    }
+    Ok(orphans.len())
 }
 
 fn open_connection(
@@ -1256,7 +1412,10 @@ mod tests {
 
     #[tokio::test]
     async fn rollups_series_growth_and_prune() {
-        let h = History::open_in_memory().await.unwrap();
+        let h = History::open_in_memory()
+            .await
+            .unwrap()
+            .with_min_rollup_allocated(0);
         let t1 = tree(10, 20, 5);
         h.record_rollup(&t1, 100, 2).await.unwrap();
         h.record_rollup(&tree(10, 25, 5), 200, 2).await.unwrap();
@@ -1329,8 +1488,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rollups_skip_small_directories_but_keep_the_root() {
+        let h = History::open_in_memory()
+            .await
+            .unwrap()
+            .with_min_rollup_allocated(100);
+        // /r/a holds 10 + 1000 bytes, /r/b 5, the root 1015.
+        h.record_rollup(&tree(10, 5, 1000), 1, 3).await.unwrap();
+        let recorded = |p: &'static str| {
+            let h = &h;
+            async move { h.size_series(Path::new(p), 0).await.unwrap().len() }
+        };
+        assert_eq!(recorded("/r").await, 1);
+        assert_eq!(recorded("/r/a").await, 1);
+        assert_eq!(recorded("/r/a/deep/deeper").await, 1);
+        assert_eq!(recorded("/r/b").await, 0);
+
+        let tiny = History::open_in_memory()
+            .await
+            .unwrap()
+            .with_min_rollup_allocated(1 << 40);
+        tiny.record_rollup(&tree(1, 1, 1), 1, 3).await.unwrap();
+        assert_eq!(tiny.size_series(Path::new("/r"), 0).await.unwrap().len(), 1);
+        assert_eq!(
+            tiny.size_series(Path::new("/r/a"), 0).await.unwrap().len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_thins_old_rollups_to_one_per_day() {
+        let h = History::open_in_memory()
+            .await
+            .unwrap()
+            .with_min_rollup_allocated(0);
+        let day = DAY_SECS;
+        let now = 100 * day;
+        // Hourly rollups for days 90..=99 (the last two days are kept in full).
+        let times: Vec<i64> = (90 * day..now).step_by(3_600).collect();
+        for &at in &times {
+            h.record_rollup(&tree(10, 20, 5), at, 1).await.unwrap();
+        }
+        let stats = h
+            .prune_retention(Duration::from_hours(24_000), now)
+            .await
+            .unwrap();
+        let full = i64::try_from(ROLLUP_FULL_RESOLUTION.as_secs()).unwrap();
+        let kept_full = times.iter().filter(|&&t| t >= now - full).count();
+        let thinned_days = 8; // days 90..=97
+        assert_eq!(stats.rollups, times.len() - kept_full - thinned_days);
+        let series = h.size_series(Path::new("/r"), 0).await.unwrap();
+        assert_eq!(series.len(), kept_full + thinned_days);
+        // The latest rollup of each thinned day survives.
+        assert!(series.iter().any(|p| p.at == 91 * day - 3_600));
+        assert!(!series.iter().any(|p| p.at == 90 * day));
+        // Thinning again changes nothing.
+        let again = h
+            .prune_retention(Duration::from_hours(24_000), now)
+            .await
+            .unwrap();
+        assert_eq!(again.rollups, 0);
+        assert_eq!(again.paths, 0);
+    }
+
+    #[tokio::test]
+    async fn retention_drops_small_rows_recorded_earlier_once() {
+        let h = History::open_in_memory()
+            .await
+            .unwrap()
+            .with_min_rollup_allocated(0);
+        h.record_rollup(&tree(10, 5, 1000), 1, 3).await.unwrap();
+        let h = h.with_min_rollup_allocated(100);
+        let stats = h
+            .prune_retention(Duration::from_hours(24), 2)
+            .await
+            .unwrap();
+        assert_eq!(stats.rollups, 0);
+        assert_eq!(stats.small_sizes, 1); // /r/b
+        assert_eq!(stats.paths, 1);
+        assert_eq!(h.size_series(Path::new("/r/b"), 0).await.unwrap().len(), 0);
+        assert_eq!(h.size_series(Path::new("/r/a"), 0).await.unwrap().len(), 1);
+        assert_eq!(h.size_series(Path::new("/r"), 0).await.unwrap().len(), 1);
+        let again = h
+            .prune_retention(Duration::from_hours(24), 2)
+            .await
+            .unwrap();
+        assert_eq!(again, PruneStats::default());
+    }
+
+    /// The single connection used to fail every operation started while another held it
+    /// (`Database is busy`); they now wait for their turn.
+    #[tokio::test]
+    async fn concurrent_operations_wait_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = History::open(&dir.path().join("h.sqlite3"))
+            .await
+            .unwrap()
+            .with_min_rollup_allocated(0);
+        let mut big = Tree::new("/big", EntryMeta::dir());
+        for i in 0..(SIZE_BATCH * 3) {
+            let d = big.add_child_raw(NodeId::ROOT, OsStr::new(&format!("d{i}")), EntryMeta::dir());
+            big.add_child_raw(d, OsStr::new("f"), file(1));
+        }
+        big.recompute_aggregates();
+        let samples = [vol(1, 10)];
+        let (rollup, sample, prune, series) = tokio::join!(
+            h.record_rollup(&big, 1, 1),
+            h.record_volumes(&samples),
+            h.prune_retention(Duration::from_hours(24), 1),
+            h.size_series(Path::new("/big"), 0),
+        );
+        rollup.unwrap();
+        sample.unwrap();
+        prune.unwrap();
+        series.unwrap();
+        assert_eq!(h.volume_series("/", 0).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn large_rollup_batches_and_odd_names() {
-        let h = History::open_in_memory().await.unwrap();
+        let h = History::open_in_memory()
+            .await
+            .unwrap()
+            .with_min_rollup_allocated(0);
         let mut t = Tree::new("/big", EntryMeta::dir());
         for i in 0..(SIZE_BATCH + 10) {
             let d = t.add_child_raw(NodeId::ROOT, OsStr::new(&format!("d{i}")), EntryMeta::dir());
