@@ -121,6 +121,8 @@ pub struct WalkParams<'a> {
     /// `false` lists only the root: its subdirectories become leaves (summarized picks keep
     /// the flag with their own sizes only).
     pub descend: bool,
+    /// Run the workers at background priority.
+    pub background: bool,
 }
 
 struct Shared<'a> {
@@ -198,6 +200,7 @@ pub fn walk(params: WalkParams<'_>) -> Result<(Tree, Vec<ScanIssue>), ScanError>
         target: Target::Node(0),
     });
 
+    let background = params.background;
     let (tx, rx) = crossbeam_channel::unbounded::<DirMsg>();
     let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Listing>(params.threads * 4);
     let summaries = std::thread::scope(|scope| -> Result<_, ScanError> {
@@ -215,7 +218,10 @@ pub fn walk(params: WalkParams<'_>) -> Result<(Tree, Vec<ScanIssue>), ScanError>
             let shared = &shared;
             let spawned = std::thread::Builder::new()
                 .name(format!("bclean-scan-{i}"))
-                .spawn_scoped(scope, move || shared.run_worker(state));
+                .spawn_scoped(scope, move || {
+                    let _priority = crate::Background::enter_if(background);
+                    shared.run_worker(state);
+                });
             if let Err(e) = spawned {
                 // Let already-running workers drain quickly, then report.
                 shared.progress.cancel();

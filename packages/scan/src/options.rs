@@ -32,6 +32,9 @@ pub struct ScanOptions {
     pub exclude: Vec<String>,
     /// Requested metadata backend (see [`crate::resolve_backend`]).
     pub backend: ScanBackend,
+    /// Run worker threads at background priority (see [`crate::priority`]), for maintenance
+    /// nobody is waiting for.
+    pub background: bool,
 }
 
 impl ScanOptions {
@@ -44,6 +47,7 @@ impl ScanOptions {
             threads: None,
             exclude: Vec::new(),
             backend: ScanBackend::Auto,
+            background: false,
         }
     }
 
@@ -59,6 +63,7 @@ impl ScanOptions {
             threads: config.threads,
             exclude: config.exclude.clone(),
             backend: config.backend,
+            background: false,
         }
     }
 
@@ -87,6 +92,13 @@ impl ScanOptions {
     #[must_use]
     pub const fn with_backend(mut self, backend: ScanBackend) -> Self {
         self.backend = backend;
+        self
+    }
+
+    /// Sets [`ScanOptions::background`].
+    #[must_use]
+    pub const fn with_background(mut self, background: bool) -> Self {
+        self.background = background;
         self
     }
 

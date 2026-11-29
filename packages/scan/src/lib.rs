@@ -42,6 +42,7 @@ mod backend;
 mod listing;
 mod options;
 mod oracle;
+pub mod priority;
 mod progress;
 mod walk;
 
@@ -54,6 +55,7 @@ use bclean_tree::Tree;
 
 pub use options::{DEFAULT_MAX_THREADS, ScanOptions};
 pub use oracle::{ListedEntry, NoPrune, PruneOracle};
+pub use priority::Background;
 pub use progress::{ProgressSnapshot, ScanProgress};
 
 /// Errors that abort a scan. Per-path read failures are reported as [`ScanIssue`]s instead.
@@ -171,6 +173,7 @@ fn scan_impl(
         oracle,
         progress,
         descend,
+        background: options.background,
     })?;
     let after = progress.snapshot();
     Ok(ScanOutcome {

@@ -749,13 +749,16 @@ impl Engine {
         let root = absolute(root)?;
         let slot = self.slot(&root);
         let _op = slot.op.lock().await;
-        self.full_scan_locked(&slot, cursor).await
+        self.full_scan_locked(&slot, cursor, false).await
     }
 
+    /// Scans `slot`'s root from scratch. With `background`, the scan runs at background
+    /// priority (see [`bclean_scan::priority`]): nobody is waiting for it.
     async fn full_scan_locked(
         &self,
         slot: &Arc<RootSlot>,
         cursor: Option<Vec<u8>>,
+        background: bool,
     ) -> Result<ScanReport> {
         let settings = self.settings();
         let progress = Arc::new(ScanProgress::new());
@@ -765,9 +768,11 @@ impl Engine {
         }
         let ticker = self.spawn_progress(slot.root.clone(), Arc::clone(&progress));
         let (options, oracle) = Self::scan_options(&settings, &slot.root);
+        let options = options.with_background(background);
         let rules = Arc::clone(&settings.rules);
         let p = Arc::clone(&progress);
         let result = tokio::task::spawn_blocking(move || {
+            let _priority = bclean_scan::Background::enter_if(background);
             let outcome = bclean_scan::scan(&options, &oracle, &p)?;
             let classes = refresh::classify_all(&rules, &outcome.tree);
             Ok::<_, ScanError>((outcome, classes))
@@ -914,7 +919,7 @@ impl Engine {
             if slot.state.read().tree.is_none() {
                 continue;
             }
-            self.refresh_locked(&slot, due, RefreshMode::Shallow)
+            self.refresh_locked(&slot, due, RefreshMode::Shallow, true)
                 .await?;
         }
         Ok(())
@@ -1002,7 +1007,7 @@ impl Engine {
             }
             return self.require_ref(&root);
         }
-        Ok(self.full_scan_locked(&slot, None).await?.snapshot)
+        Ok(self.full_scan_locked(&slot, None, false).await?.snapshot)
     }
 
     /// Whether a change source keeps `root` current (an index root of a running daemon).
@@ -1088,7 +1093,7 @@ impl Engine {
         };
         let slot = self.slot(&deepest);
         let _op = slot.op.lock().await;
-        self.refresh_locked(&slot, vec![path], RefreshMode::Deep { expand })
+        self.refresh_locked(&slot, vec![path], RefreshMode::Deep { expand }, false)
             .await
     }
 
@@ -1103,10 +1108,17 @@ impl Engine {
     ///
     /// * [`EngineError::Scan`] on scan failures
     pub async fn apply_dirty(&self, dirs: Vec<PathBuf>) -> Result<()> {
-        self.apply_dirs(dirs, RefreshMode::Shallow).await
+        self.apply_dirs(dirs, RefreshMode::Shallow, false).await
     }
 
-    async fn apply_dirs(&self, dirs: Vec<PathBuf>, mode: RefreshMode) -> Result<()> {
+    /// Refreshes `dirs` in every root holding them (see [`Self::group_by_root`]), at
+    /// background priority when `background` is set.
+    async fn apply_dirs(
+        &self,
+        dirs: Vec<PathBuf>,
+        mode: RefreshMode,
+        background: bool,
+    ) -> Result<()> {
         let outer = matches!(mode, RefreshMode::Shallow);
         for (root, mut dirs) in self.group_by_root(dirs, outer) {
             dirs.sort();
@@ -1119,7 +1131,7 @@ impl Engine {
             if slot.state.read().tree.is_none() {
                 continue;
             }
-            self.refresh_locked(&slot, dirs, mode).await?;
+            self.refresh_locked(&slot, dirs, mode, background).await?;
         }
         Ok(())
     }
@@ -1249,7 +1261,7 @@ impl Engine {
         );
         let started = Instant::now();
         let result = self
-            .refresh_locked(slot, outer, RefreshMode::Deep { expand: false })
+            .refresh_locked(slot, outer, RefreshMode::Deep { expand: false }, true)
             .await;
         let percent = u32::from(
             self.settings()
@@ -1312,14 +1324,29 @@ impl Engine {
             return self.request_rescans(batch.dirty).await;
         }
         log::debug!("applying change batch: {} dirs", batch.dirty.len());
-        self.apply_dirs(batch.dirty, RefreshMode::Shallow).await
+        self.apply_dirs(batch.dirty, RefreshMode::Shallow, true)
+            .await
     }
 
+    /// Scans `slot`'s root from scratch where a refresh cannot proceed.
+    async fn rescan_root_instead(
+        &self,
+        slot: &Arc<RootSlot>,
+        background: bool,
+    ) -> Result<(SnapshotRef, Option<Arc<Tree>>)> {
+        let report = self.full_scan_locked(slot, None, background).await?;
+        Ok((report.snapshot, None))
+    }
+
+    /// Refreshes `dirs` in `slot`'s tree (see [`refresh::refresh_dirs`]), re-classifies what
+    /// changed, and publishes `TREE_UPDATED`. With `background`, the work runs at background
+    /// priority (see [`bclean_scan::priority`]).
     async fn refresh_locked(
         &self,
         slot: &Arc<RootSlot>,
         dirs: Vec<PathBuf>,
         mode: RefreshMode,
+        background: bool,
     ) -> Result<(SnapshotRef, Option<Arc<Tree>>)> {
         let settings = self.settings();
         let deep = matches!(mode, RefreshMode::Deep { .. });
@@ -1335,17 +1362,19 @@ impl Engine {
             }
         };
         let Some(tree) = tree else {
-            return Ok((self.full_scan_locked(slot, None).await?.snapshot, None));
+            return self.rescan_root_instead(slot, background).await;
         };
         let (mut classes, cooldowns) = {
             let state = slot.state.read();
             (state.classes.clone(), state.cooldowns.clone())
         };
         let (options, oracle) = Self::scan_options(&settings, &slot.root);
+        let options = options.with_background(background);
         let rules = Arc::clone(&settings.rules);
         let started = Instant::now();
         let dirs_count = dirs.len();
         let joined = tokio::task::spawn_blocking(move || {
+            let _priority = bclean_scan::Background::enter_if(background);
             let mut tree = Arc::unwrap_or_clone(tree);
             let progress = ScanProgress::new();
             let ctx = refresh::ScanCtx {
@@ -1367,14 +1396,14 @@ impl Engine {
             Err(e) => {
                 // The tree may have been lost with the panicked task: rebuild it from scratch.
                 log::error!("refresh of {} failed: {e}", slot.root.display());
-                return Ok((self.full_scan_locked(slot, None).await?.snapshot, None));
+                return self.rescan_root_instead(slot, background).await;
             }
         };
         slot.state.write().tree = Some(Arc::new(tree));
         let (affected, subtree, deferred, costly) = match result? {
             Refresh::Full => {
                 log::info!("{} changed at its root; rescanning it", slot.root.display());
-                return Ok((self.full_scan_locked(slot, None).await?.snapshot, None));
+                return self.rescan_root_instead(slot, background).await;
             }
             Refresh::Partial {
                 affected,
@@ -1904,7 +1933,7 @@ impl Engine {
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
         let refreshed = async {
-            self.apply_dirs(remaining, RefreshMode::Deep { expand: false })
+            self.apply_dirs(remaining, RefreshMode::Deep { expand: false }, false)
                 .await?;
             self.apply_dirty(parents).await
         };

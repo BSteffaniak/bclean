@@ -156,7 +156,11 @@ alarms, and can auto-clean).
 - `bclean service install` registers launchd / systemd `--user` / Task Scheduler.
 - The daemon runs at background CPU priority (nice 10, below-normal on Windows), whether
   installed as a service or spawned by a client (`daemon.background_priority`, default on).
-  Disk I/O is not throttled, because user-requested deletions run in the daemon.
+  Disk I/O is not throttled process-wide, because user-requested deletions run in the daemon.
+  Watcher-driven work (change batches, lost-history rescans, re-measurements) runs on threads
+  moved to the background band (`bclean_scan::priority`: `PRIO_DARWIN_BG` on macOS, which
+  also means efficiency cores and throttled I/O; background mode on Windows; `SCHED_BATCH`
+  on Linux): nice barely matters on macOS, where scheduling follows the thread's QoS.
 - `bclean status` shows full scans and incremental refreshes per root since the daemon
   started: after the initial scan, full scans should stay flat while refreshes climb.
 
