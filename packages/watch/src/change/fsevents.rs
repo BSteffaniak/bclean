@@ -120,8 +120,16 @@ mod ffi {
         pub fn FSEventsCopyUUIDForDevice(dev: libc::dev_t) -> CFUUIDRef;
     }
 
+    /// `QOS_CLASS_USER_INITIATED` from `<sys/qos.h>`.
+    pub const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+
     // libdispatch is part of libSystem, which is always linked.
     unsafe extern "C" {
+        pub fn dispatch_queue_attr_make_with_qos_class(
+            attr: *const c_void,
+            qos_class: u32,
+            relative_priority: std::ffi::c_int,
+        ) -> *const c_void;
         pub fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueue;
         pub fn dispatch_release(object: *mut c_void);
         pub fn dispatch_sync_f(
@@ -241,7 +249,7 @@ impl Events {
                 if self.kernel_dropped {
                     "kernel queue overflow"
                 } else {
-                    "bclean fell behind"
+                    "dropped in user space before reaching bclean"
                 }
             );
             self.dropped = 0;
@@ -489,9 +497,22 @@ fn create_stream(
     if stream.is_null() {
         return Err(WatchError::Backend("FSEventStreamCreate failed".into()));
     }
-    // SAFETY: the label is a static NUL-terminated string; a null attr means a serial queue.
-    let queue =
-        unsafe { ffi::dispatch_queue_create(c"dev.bclean.fsevents".as_ptr(), std::ptr::null()) };
+    // The daemon runs at background priority, and under heavy load (a build on every core) its
+    // callback queue was starved until fseventsd gave up on it and dropped events
+    // (`UserDropped`), each costing a rescan. The callback only hands paths to a channel, so
+    // running it at a user-initiated QoS costs nothing and keeps the stream drained.
+    // SAFETY: a null attr is DISPATCH_QUEUE_SERIAL; the returned attr is an immortal object
+    // owned by libdispatch.
+    let attr = unsafe {
+        ffi::dispatch_queue_attr_make_with_qos_class(
+            std::ptr::null(),
+            ffi::QOS_CLASS_USER_INITIATED,
+            0,
+        )
+    };
+    // SAFETY: the label is a static NUL-terminated string; `attr` is a valid serial queue
+    // attribute (or null, which also means serial).
+    let queue = unsafe { ffi::dispatch_queue_create(c"dev.bclean.fsevents".as_ptr(), attr) };
     // SAFETY: `stream` and `queue` are valid; scheduling must precede FSEventStreamStart.
     let started = unsafe {
         ffi::FSEventStreamSetDispatchQueue(stream, queue);

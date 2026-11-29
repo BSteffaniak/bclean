@@ -103,6 +103,10 @@ alarms, and can auto-clean).
   time): after a rescan taking `T`, the next waits `T × 19`, and requests arriving meanwhile
   are merged. Under heavy filesystem load FSEvents can lose history for a whole root every few
   seconds; unbudgeted, each loss cost a full home-directory scan on every core, back to back.
+- The FSEvents callback queue runs at user-initiated QoS although the daemon is a background
+  process: under a build on every core, a starved queue made fseventsd drop events
+  (`UserDropped`), each costing a pass over the root. The callback only hands paths to a
+  channel.
 - Changes inside a summarized directory (`target/` during a build) re-measure it at most once
   per `monitor.summary_refresh_interval` (default 5m), or less often when re-measuring
   takes more than `monitor.rescan_budget_percent` of wall time.
