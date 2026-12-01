@@ -18,6 +18,7 @@
 mod classify;
 mod explain;
 mod ignore;
+mod live;
 pub mod matcher;
 pub mod score;
 

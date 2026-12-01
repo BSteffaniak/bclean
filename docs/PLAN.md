@@ -19,7 +19,14 @@ alarms, and can auto-clean).
   - `OS_LAST_USED`: Spotlight `kMDItemLastUsedDate`, Windows last access
   - `GIT_STATE`: merged/deleted-branch worktrees, orphaned worktree dirs
 - **Confidence**: anchored detection (`target/` only with sibling `Cargo.toml`), `CACHEDIR.TAG`
-  is always high confidence, a gitignored subtree is a low-confidence guess.
+  is always high confidence, a gitignored subtree is a low-confidence guess. Those two generic
+  matches give way to specific rules inside them (`~/.cargo/git` is tagged, but its checkouts
+  and repositories have rules of their own; an ignored folder of worktrees holds `target/`s).
+- **In use** (`not_live`, for temp files): sockets, `*.pid`, and lock files mark a folder as
+  possibly in use only if they are: touched in the last hour, a socket that accepts a
+  connection, a pid file of a running process, or a lock file someone holds a lock on.
+  Programs that exit leave these behind; taken at face value, their folders were never
+  cleaned.
 - **Score** = reclaimable bytes × staleness factor × confidence ÷ regen cost.
 - `bclean explain <path>` shows the rule, signals, score, and action.
 

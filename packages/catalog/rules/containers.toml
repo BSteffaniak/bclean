@@ -78,7 +78,8 @@ priority = 10
 ephemeral = { kind = "VM_IMAGE", regen_cost = "EXPENSIVE" }
 action = { kind = "REPORT" }
 [rules.colima_vm.match]
-path = ["~/.colima", "~/.lima"]
+# Colima keeps its profiles (and their Lima VMs) in ~/.config/colima since 0.6.
+path = ["~/.colima", "~/.lima", "~/.config/colima"]
 os = ["MACOS", "LINUX"]
 
 [rules.lima_cache]

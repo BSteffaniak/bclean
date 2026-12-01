@@ -495,8 +495,7 @@ impl<'a> Classifier<'a> {
         let mut matched: BTreeSet<NodeId> = BTreeSet::new();
         match self.match_start(tree, start) {
             (Some(c), _) if !self.splits(tree, c.node, &c.path, c.rule) => {
-                matched.insert(c.node);
-                candidates.push(c);
+                self.settle_generic(tree, c, &mut candidates, &mut matched);
             }
             (_, true) => {}
             _ => self.walk(tree, start, &mut candidates, &mut matched),
@@ -635,13 +634,13 @@ impl<'a> Classifier<'a> {
                         continue;
                     }
                     let reasons = match_reasons(self.rules, &result, &probe);
-                    matched.insert(child);
-                    candidates.push(Candidate {
+                    let candidate = Candidate {
                         node: child,
                         path,
                         rule: Some(result.winner),
                         reasons,
-                    });
+                    };
+                    self.settle_generic(tree, candidate, candidates, matched);
                     continue;
                 }
                 if !sealed
@@ -654,6 +653,44 @@ impl<'a> Classifier<'a> {
                 }
             }
         }
+    }
+
+    /// Records `candidate`, unless a generic rule matched it (`CACHEDIR.TAG`, gitignored) and
+    /// specific rules match things inside it: then those are recorded instead.
+    ///
+    /// A generic match only says "some cache" or "something git ignores", and offers no more
+    /// than moving it to the trash. Matched whole, it hid what the catalog knows exactly:
+    /// `~/.cargo/git` (tagged) covered the cargo checkout and repository caches, and an
+    /// ignored `.claude/worktrees` covered the Cargo `target/` of every worktree in it.
+    fn settle_generic(
+        &self,
+        tree: &Tree,
+        candidate: Candidate,
+        candidates: &mut Vec<Candidate>,
+        matched: &mut BTreeSet<NodeId>,
+    ) {
+        let generic = candidate
+            .rule
+            .is_some_and(|r| self.rules.rule(r).synthetic.is_some());
+        if generic
+            && tree.kind(candidate.node) == EntryKind::Dir
+            && tree.has_children(candidate.node)
+        {
+            let mut inner = Vec::new();
+            let mut inner_matched = BTreeSet::new();
+            self.walk(tree, candidate.node, &mut inner, &mut inner_matched);
+            let specific = inner.iter().any(|c| {
+                c.rule
+                    .is_some_and(|r| self.rules.rule(r).synthetic.is_none())
+            });
+            if specific {
+                candidates.extend(inner);
+                matched.extend(inner_matched);
+                return;
+            }
+        }
+        matched.insert(candidate.node);
+        candidates.push(candidate);
     }
 
     fn durable_candidates(

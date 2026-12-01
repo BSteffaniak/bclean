@@ -355,6 +355,7 @@ dependencies = [
  "gix",
  "globset",
  "rayon",
+ "rustix",
  "tempfile",
  "thiserror",
 ]

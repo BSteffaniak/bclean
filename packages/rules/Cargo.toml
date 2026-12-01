@@ -20,6 +20,9 @@ globset = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "std"] }
+
 [dev-dependencies]
 bclean_catalog = { workspace = true }
 filetime = { workspace = true }

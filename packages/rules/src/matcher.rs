@@ -1000,7 +1000,7 @@ impl Live {
     /// that does). An entry that only holds one deeper is worth looking into.
     fn find(&self, probe: &Probe<'_>) -> Option<(String, bool)> {
         let entry = probe.dir.join(probe.name);
-        if let Some(why) = self.judge(probe.name, probe.kind) {
+        if let Some(why) = self.judge(&entry, probe.name, probe.kind) {
             return Some((format!("{} ({why})", Path::new(probe.name).display()), true));
         }
         if let Some(found) = self.beside(probe, &entry) {
@@ -1039,14 +1039,15 @@ impl Live {
             let found = match node {
                 Some((tree, parent)) if tree.has_children(parent) => {
                     tree.children(parent).find_map(|c| {
-                        self.judge(tree.name(c), tree.kind(c))
+                        self.judge(&dir.join(tree.name(c)), tree.name(c), tree.kind(c))
                             .map(|why| (tree.name(c).to_os_string(), why))
                     })
                 }
                 _ => std::fs::read_dir(dir).ok().and_then(|entries| {
                     entries.flatten().find_map(|e| {
                         let name = e.file_name();
-                        self.judge(&name, fs_kind(&e)).map(|why| (name, why))
+                        self.judge(&dir.join(&name), &name, fs_kind(&e))
+                            .map(|why| (name, why))
                     })
                 }),
             };
@@ -1057,18 +1058,21 @@ impl Live {
         None
     }
 
-    fn judge(&self, name: &OsStr, kind: EntryKind) -> Option<&'static str> {
-        if self.special && kind == EntryKind::Other {
-            Some("socket, pipe, or device")
+    /// Why the entry at `path` makes its surroundings live, if it does: it is a special file
+    /// or has a marker name, and is in use (see [`crate::live`]).
+    fn judge(&self, path: &Path, name: &OsStr, kind: EntryKind) -> Option<&'static str> {
+        let why = if self.special && kind == EntryKind::Other {
+            "socket, pipe, or device"
         } else if self
             .names
             .as_ref()
             .is_some_and(|names| names.is_match(Path::new(name)))
         {
-            Some("name")
+            "name"
         } else {
-            None
-        }
+            return None;
+        };
+        crate::live::in_use(path, kind).then_some(why)
     }
 
     /// Searches the materialized children of `node`, each level before the next (so a live
@@ -1084,7 +1088,7 @@ impl Live {
             return self.find_in_fs(path, seen);
         }
         if let Some((name, why)) = tree.children(node).find_map(|c| {
-            self.judge(tree.name(c), tree.kind(c))
+            self.judge(&path.join(tree.name(c)), tree.name(c), tree.kind(c))
                 .map(|why| (tree.name(c), why))
         }) {
             return Some((PathBuf::from(name), why));
@@ -1112,7 +1116,7 @@ impl Live {
             }
             let kind = fs_kind(&entry);
             let name = entry.file_name();
-            if let Some(why) = self.judge(&name, kind) {
+            if let Some(why) = self.judge(&dir.join(&name), &name, kind) {
                 return Some((PathBuf::from(name), why));
             }
             if kind == EntryKind::Dir {

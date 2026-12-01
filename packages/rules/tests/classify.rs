@@ -512,3 +512,54 @@ action = {{ kind = "DELETE" }}
         e.near_misses
     );
 }
+
+/// A generic match (gitignored, `CACHEDIR.TAG`) gives way to specific rules inside it, and
+/// stays whole when there are none.
+#[test]
+fn specific_rules_inside_generic_matches_win() {
+    let f = fixture();
+    let old = f.root.join("old");
+    fs::write(
+        old.join(".gitignore"),
+        "/target\n/generated/\n/worktrees/\n",
+    )
+    .unwrap();
+    write(&old.join("worktrees/wt/Cargo.toml"), 10);
+    write(&old.join("worktrees/wt/src/main.rs"), 10);
+    write(&old.join("worktrees/wt/target/debug/big"), 40_000);
+    let tagged = f.root.join("tagged");
+    write(&tagged.join("proj/Cargo.toml"), 10);
+    write(&tagged.join("proj/target/debug/big"), 20_000);
+    fs::write(
+        tagged.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    write(&f.root.join("plain-cache/blob"), 5_000);
+    fs::write(
+        f.root.join("plain-cache/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    age(&f.root, NOW - 400 * DAY);
+
+    let tree = scan(&f.root);
+    let set = rules(&f.root, true);
+    let engine = StalenessEngine::with_defaults(NOW);
+    let results = Classifier::new(&set, &engine).classify_tree(&tree);
+    let rule = |rel: &str| {
+        results
+            .iter()
+            .find(|e| e.path == f.root.join(rel))
+            .map(|e| e.classification.rule_id.clone().unwrap_or_default())
+    };
+    assert_eq!(
+        rule("old/worktrees/wt/target").as_deref(),
+        Some("cargo_target")
+    );
+    assert_eq!(rule("old/worktrees"), None, "not claimed whole");
+    assert_eq!(rule("tagged/proj/target").as_deref(), Some("cargo_target"));
+    assert_eq!(rule("tagged"), None);
+    assert_eq!(rule("plain-cache").as_deref(), Some("cachedir_tag"));
+    assert_eq!(rule("old/generated").as_deref(), Some("gitignored"));
+}
