@@ -374,6 +374,13 @@ struct RootState {
     /// replays the loss and rescans instead of forgetting it.
     rescan_owed: bool,
     owed_cursor: Option<Vec<u8>>,
+    /// Progress of the incremental refresh or reconcile running now, so shutdown can cancel
+    /// it (see [`Engine::stop_scans`]).
+    refreshing: Option<Arc<ScanProgress>>,
+    /// An update was cancelled for shutdown: the tree may lack changes its cursor claims, so
+    /// it is not saved (the snapshot on disk and its cursor stay consistent, and the changes
+    /// are replayed on the next start).
+    interrupted: bool,
 }
 
 #[derive(Debug)]
@@ -863,16 +870,44 @@ impl Engine {
         Ok(())
     }
 
-    /// Cancels running full scans and every full scan started from now on, for shutdown.
-    /// Cancelled scans keep the previous tree, and roots that still owe a rescan keep
-    /// recording the cursor from before the loss (see [`Engine::apply_batch`]).
+    /// Cancels running full scans, incremental refreshes, and reconciles, and every one
+    /// started from now on, for shutdown. Cancelled scans keep the previous tree, and roots
+    /// that still owe a rescan keep recording the cursor from before the loss (see
+    /// [`Engine::apply_batch`]); roots whose refresh was cancelled are not saved.
+    ///
+    /// A replacement daemon (started by a client of a newer build) waits for this one to
+    /// exit, and saving each root waits for the operation running in it: a reconcile of lost
+    /// history checking every directory of `~` held the daemon for minutes.
     pub fn stop_scans(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
         for slot in self.slots() {
-            let progress = slot.state.read().progress.clone();
-            if let Some(progress) = progress {
+            let (progress, refreshing) = {
+                let state = slot.state.read();
+                (state.progress.clone(), state.refreshing.clone())
+            };
+            for progress in progress.into_iter().chain(refreshing) {
                 progress.cancel();
             }
+        }
+    }
+
+    /// Registers the progress of an incremental refresh or reconcile in `slot`, cancelled
+    /// already when the engine is stopping.
+    fn start_refreshing(&self, slot: &RootSlot) -> Arc<ScanProgress> {
+        let progress = Arc::new(ScanProgress::new());
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            progress.cancel();
+        }
+        slot.state.write().refreshing = Some(Arc::clone(&progress));
+        progress
+    }
+
+    /// Ends what [`Self::start_refreshing`] began, noting a cancellation.
+    fn finish_refreshing(slot: &RootSlot, progress: &ScanProgress) {
+        let mut state = slot.state.write();
+        state.refreshing = None;
+        if progress.is_cancelled() {
+            state.interrupted = true;
         }
     }
 
@@ -902,6 +937,13 @@ impl Engine {
                 continue;
             }
             let _op = slot.op.lock().await;
+            if slot.state.read().interrupted {
+                log::info!(
+                    "not saving {}: an update was interrupted; its changes are replayed on the next start",
+                    slot.root.display()
+                );
+                continue;
+            }
             if due(&slot) {
                 self.persist(&slot).await?;
             }
@@ -1364,12 +1406,15 @@ impl Engine {
             .0
             .effective_threads();
         let started = Instant::now();
+        let progress = self.start_refreshing(slot);
+        let task_progress = Arc::clone(&progress);
         let found = tokio::task::spawn_blocking(move || {
             let _priority = bclean_scan::Background::enter();
-            refresh::stale_dirs(&tree, &starts, since, &inner, threads, true)
+            refresh::stale_dirs(&tree, &starts, since, &inner, threads, true, &task_progress)
         })
-        .await?;
-        let Some(stale) = found else {
+        .await;
+        Self::finish_refreshing(slot, &progress);
+        let Some(stale) = found?? else {
             log::info!("{} changed at its root; rescanning it", slot.root.display());
             let result = self.full_scan_locked(slot, None, true).await.map(drop);
             drop(op);
@@ -1485,14 +1530,16 @@ impl Engine {
         let rules = Arc::clone(&settings.rules);
         let started = Instant::now();
         let dirs_count = dirs.len();
+        let progress = self.start_refreshing(slot);
+        let task_progress = Arc::clone(&progress);
         let joined = tokio::task::spawn_blocking(move || {
             let _priority = bclean_scan::Background::enter_if(background);
             let mut tree = Arc::unwrap_or_clone(tree);
-            let progress = ScanProgress::new();
+            let progress = &*task_progress;
             let ctx = refresh::ScanCtx {
                 options: &options,
                 oracle: &oracle,
-                progress: &progress,
+                progress,
             };
             let now = Instant::now();
             let mut allow = |path: &Path| cooldowns.get(path).is_none_or(|t| now >= *t);
@@ -1503,6 +1550,7 @@ impl Engine {
             (tree, classes, result, progress.snapshot().dirs)
         })
         .await;
+        Self::finish_refreshing(slot, &progress);
         let (tree, classes, result, dirs_read) = match joined {
             Ok(v) => v,
             Err(e) => {
@@ -1533,24 +1581,14 @@ impl Engine {
             affected.len(),
             deferred.len()
         );
-        let finished = Instant::now();
         let changed = !affected.is_empty() || subtree.is_some();
-        {
-            let mut state = slot.state.write();
-            state.cooldowns.retain(|_, t| *t > finished);
-            for costly in costly {
-                state.deferred_dirs.remove(&costly.path);
-                let wait = Self::cooldown(&settings, costly.took, costly.summarized);
-                state.cooldowns.insert(costly.path, finished + wait);
-            }
-            state.deferred_dirs.extend(deferred);
-            state.refreshes += 1;
-            if changed {
-                state.classes = classes;
-                state.generation += 1;
-                state.unsaved_since.get_or_insert(finished);
-            }
-        }
+        Self::record_refresh(
+            &settings,
+            slot,
+            deferred,
+            costly,
+            changed.then_some(classes),
+        );
         let snapshot = self.require_ref(&slot.root)?;
         if !changed {
             return Ok((snapshot, None));
@@ -1560,6 +1598,32 @@ impl Engine {
             self.sync_outer(slot, affected).await;
         }
         Ok((snapshot, subtree))
+    }
+
+    /// Records a completed refresh in `slot`: cooldowns and postponed directories, and the
+    /// new classifications when the tree changed.
+    fn record_refresh(
+        settings: &Settings,
+        slot: &RootSlot,
+        deferred: Vec<PathBuf>,
+        costly: Vec<refresh::Costly>,
+        classes: Option<BTreeMap<PathBuf, Classification>>,
+    ) {
+        let finished = Instant::now();
+        let mut state = slot.state.write();
+        state.cooldowns.retain(|_, t| *t > finished);
+        for costly in costly {
+            state.deferred_dirs.remove(&costly.path);
+            let wait = Self::cooldown(settings, costly.took, costly.summarized);
+            state.cooldowns.insert(costly.path, finished + wait);
+        }
+        state.deferred_dirs.extend(deferred);
+        state.refreshes += 1;
+        if let Some(classes) = classes {
+            state.classes = classes;
+            state.generation += 1;
+            state.unsaved_since.get_or_insert(finished);
+        }
     }
 
     /// Copies `paths`, just rescanned in `slot` (a nested root such as `~`), into every loaded

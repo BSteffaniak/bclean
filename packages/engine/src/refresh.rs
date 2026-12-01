@@ -142,6 +142,9 @@ fn refresh_shallow(
     let mut summarized_done: Vec<NodeId> = Vec::new();
     let mut listed: BTreeSet<NodeId> = BTreeSet::new();
     for dir in dirs {
+        if ctx.progress.is_cancelled() {
+            return Err(ScanError::Cancelled);
+        }
         if !dir.starts_with(&root) {
             continue;
         }
@@ -420,7 +423,10 @@ fn refresh_deep(
 /// background priority when `background` is set.
 ///
 /// Returns `None` when the root itself is gone or no longer a directory (a full rescan).
-#[must_use]
+///
+/// # Errors
+///
+/// * [`ScanError::Cancelled`] if `progress` was cancelled (checked before each directory)
 pub fn stale_dirs(
     tree: &Tree,
     starts: &[PathBuf],
@@ -428,7 +434,8 @@ pub fn stale_dirs(
     skip: &[PathBuf],
     threads: usize,
     background: bool,
-) -> Option<StaleDirs> {
+    progress: &ScanProgress,
+) -> Result<Option<StaleDirs>, ScanError> {
     let root = tree.root_path();
     let skip: BTreeSet<NodeId> = skip
         .iter()
@@ -474,6 +481,9 @@ pub fn stale_dirs(
                     let _priority = bclean_scan::Background::enter_if(background);
                     let mut out = Vec::new();
                     loop {
+                        if progress.is_cancelled() {
+                            break;
+                        }
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(&dir) = candidates.get(i) else {
                             break;
@@ -513,17 +523,20 @@ pub fn stale_dirs(
             .flat_map(|w| w.join().unwrap_or_default())
             .collect()
     });
+    if progress.is_cancelled() {
+        return Err(ScanError::Cancelled);
+    }
     if root_gone.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
+        return Ok(None);
     }
     stale.sort_unstable();
     stale.dedup();
     let mut dirs: Vec<PathBuf> = stale.into_iter().map(|n| tree.path(n)).collect();
     dirs.sort();
-    Some(StaleDirs {
+    Ok(Some(StaleDirs {
         checked: candidates.len(),
         dirs,
-    })
+    }))
 }
 
 /// What [`stale_dirs`] found.
@@ -804,7 +817,9 @@ mod tests {
                 &[],
                 threads,
                 background,
+                &ScanProgress::new(),
             )
+            .unwrap()
             .unwrap();
             println!(
                 "{} (background: {background}): {} dirs checked, {} stale, in {:.2?}",

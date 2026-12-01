@@ -177,7 +177,11 @@ alarms, and can auto-clean).
 ## Daemon
 
 - `bclean` connects to the daemon and spawns it detached if absent; version handshake restarts
-  stale daemons. `bclean watch` runs the same engine in the foreground; `--no-daemon` does a
+  stale daemons. A daemon asked to shut down stops listening at once, cancels running scans,
+  refreshes, and reconciles (a root whose update was cancelled is not saved: its snapshot and
+  cursor on disk stay consistent and the changes are replayed), and saves the rest. Its
+  replacement waits for the data-directory lock up to 5 minutes, giving up early if another
+  daemon starts listening, and the client waits as long as the replacement runs. `bclean watch` runs the same engine in the foreground; `--no-daemon` does a
   standalone scan.
 - Unix socket (macOS/Linux) / named pipe (Windows), newline-delimited JSON frames.
 - `bclean service install` registers launchd / systemd `--user` / Task Scheduler.

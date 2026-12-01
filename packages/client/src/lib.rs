@@ -34,6 +34,9 @@ pub enum ClientError {
     /// The daemon did not become reachable in time.
     #[error("timed out waiting for the bclean daemon at {0}")]
     Timeout(Endpoint),
+    /// The spawned daemon exited without ever listening (see its log).
+    #[error("the bclean daemon exited before listening at {0} ({1}); see its log")]
+    Exited(Endpoint, std::process::ExitStatus),
     /// The daemon closed the connection.
     #[error("the bclean daemon closed the connection")]
     Disconnected,
@@ -58,7 +61,9 @@ pub struct ClientOptions {
     pub daemon_args: Vec<OsString>,
     /// File receiving the spawned daemon's stdout/stderr.
     pub daemon_log: Option<PathBuf>,
-    /// How long to wait for a spawned daemon to start listening.
+    /// How long to wait for a spawned daemon to start listening. It may first wait for the
+    /// daemon it replaces to finish saving its index (see `bclean daemon run`); the wait ends
+    /// early if it exits.
     pub start_timeout: Duration,
     /// Version string sent in the handshake and compared with the daemon's.
     pub client_version: String,
@@ -81,7 +86,7 @@ impl ClientOptions {
             daemon_exe: None,
             daemon_args: vec!["daemon".into(), "run".into()],
             daemon_log: None,
-            start_timeout: Duration::from_secs(30),
+            start_timeout: Duration::from_mins(6),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
             restart_on_version_mismatch: true,
             build: None,
@@ -110,8 +115,8 @@ impl Client {
         let client = match Self::try_connect(options).await? {
             Some(client) => client,
             None if options.autostart => {
-                spawn_daemon(options)?;
-                Self::wait_for_daemon(options).await?
+                let mut daemon = spawn_daemon(options)?;
+                Self::wait_for_daemon(options, &mut daemon).await?
             }
             None => return Err(ClientError::NotRunning(options.endpoint.clone())),
         };
@@ -135,8 +140,8 @@ impl Client {
             options.build.as_deref().unwrap_or("-")
         );
         client.shutdown_daemon(options).await?;
-        spawn_daemon(options)?;
-        Self::wait_for_daemon(options).await
+        let mut daemon = spawn_daemon(options)?;
+        Self::wait_for_daemon(options, &mut daemon).await
     }
 
     /// Connects only if a daemon is already listening.
@@ -184,14 +189,32 @@ impl Client {
         }
     }
 
-    async fn wait_for_daemon(options: &ClientOptions) -> Result<Self, ClientError> {
-        let deadline = Instant::now() + options.start_timeout;
+    /// Waits for `daemon` (just spawned) or another daemon to listen, while `daemon` runs.
+    async fn wait_for_daemon(
+        options: &ClientOptions,
+        daemon: &mut std::process::Child,
+    ) -> Result<Self, ClientError> {
+        let started = Instant::now();
+        let deadline = started + options.start_timeout;
+        let mut told = false;
         loop {
             if let Some(client) = Self::try_connect(options).await? {
                 return Ok(client);
             }
+            if let Ok(Some(status)) = daemon.try_wait() {
+                // Another client's daemon may have won the race.
+                return Self::try_connect(options)
+                    .await?
+                    .ok_or_else(|| ClientError::Exited(options.endpoint.clone(), status));
+            }
             if Instant::now() >= deadline {
                 return Err(ClientError::Timeout(options.endpoint.clone()));
+            }
+            if !told && started.elapsed() >= Duration::from_secs(3) {
+                log::info!(
+                    "waiting for the bclean daemon to start (the previous one is saving its index)"
+                );
+                told = true;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -279,12 +302,14 @@ fn outdated_client(server: &ServerHello, options: &ClientOptions) -> bool {
         && server.build == bclean_protocol::installed_build_id()
 }
 
-/// Spawns the daemon fully detached from the current terminal/session.
+/// Spawns the daemon fully detached from the current terminal/session. The returned child
+/// tells whether it is still running; it is never waited for to exit, and dropping it leaves
+/// the daemon running.
 ///
 /// # Errors
 ///
 /// * If the executable cannot be resolved or spawned, or the log file cannot be opened
-pub fn spawn_daemon(options: &ClientOptions) -> Result<(), ClientError> {
+pub fn spawn_daemon(options: &ClientOptions) -> Result<std::process::Child, ClientError> {
     let exe = match &options.daemon_exe {
         Some(exe) => exe.clone(),
         None => std::env::current_exe().map_err(ClientError::Spawn)?,
@@ -306,8 +331,7 @@ pub fn spawn_daemon(options: &ClientOptions) -> Result<(), ClientError> {
         command.stdout(Stdio::null()).stderr(Stdio::null());
     }
     detach(&mut command);
-    // The child is intentionally not waited on: it outlives this process.
-    command.spawn().map(drop).map_err(ClientError::Spawn)
+    command.spawn().map_err(ClientError::Spawn)
 }
 
 #[cfg(unix)]

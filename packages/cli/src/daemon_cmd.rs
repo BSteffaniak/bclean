@@ -27,7 +27,7 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
         .data_dir
         .clone()
         .unwrap_or_else(|| ctx.dirs.data.clone());
-    let _lock = lock_data_dir(&data_dir).await?;
+    let _lock = lock_data_dir(&data_dir, ctx).await?;
     ensure_not_listening(ctx).await?;
     let engine = ctx.engine().await?;
     log::info!(
@@ -57,7 +57,11 @@ async fn ensure_not_listening(ctx: &Ctx) -> anyhow::Result<()> {
 }
 
 /// How long a starting daemon waits for the previous one to release the data directory.
-const LOCK_WAIT: Duration = Duration::from_secs(30);
+///
+/// A daemon shutting down stops listening at once but saves its snapshots before it exits,
+/// which takes seconds and, on a nearly full disk, minutes. Giving up after 30 seconds left
+/// no daemon at all, and the client that asked for the replacement timed out.
+const LOCK_WAIT: Duration = Duration::from_mins(5);
 
 /// Locks `daemon.lock` in `data_dir` for as long as the returned file lives (the process
 /// lifetime), waiting up to [`LOCK_WAIT`] for a daemon that is shutting down.
@@ -69,7 +73,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// # Errors
 ///
 /// * If the lock file cannot be opened, or another daemon still holds it after [`LOCK_WAIT`]
-async fn lock_data_dir(data_dir: &Path) -> anyhow::Result<std::fs::File> {
+/// * If another daemon starts listening meanwhile (two clients started one each)
+async fn lock_data_dir(data_dir: &Path, ctx: &Ctx) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("creating {}", data_dir.display()))?;
     let path = data_dir.join("daemon.lock");
@@ -82,6 +87,7 @@ async fn lock_data_dir(data_dir: &Path) -> anyhow::Result<std::fs::File> {
         .with_context(|| format!("opening {}", path.display()))?;
     let deadline = Instant::now() + LOCK_WAIT;
     let mut waiting = false;
+    let mut checked = Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => break,
@@ -97,6 +103,12 @@ async fn lock_data_dir(data_dir: &Path) -> anyhow::Result<std::fs::File> {
                 if !waiting {
                     log::info!("waiting for the previous bclean daemon (pid {holder}) to exit");
                     waiting = true;
+                }
+                // The holder is a daemon that is running, not one shutting down: this one is
+                // not needed.
+                if checked.elapsed() >= Duration::from_secs(1) {
+                    ensure_not_listening(ctx).await?;
+                    checked = Instant::now();
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
