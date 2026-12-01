@@ -316,21 +316,61 @@ mod tests {
     }
 
     fn rust_defaults() -> Vec<KeepSpec> {
-        ["release/*", "*/release/*"]
-            .into_iter()
-            .flat_map(|dir| {
-                [
-                    KeepSpec {
-                        glob: dir.to_owned(),
-                        executable: true,
-                    },
-                    KeepSpec {
-                        glob: format!("{dir}.{{dylib,so,dll}}"),
-                        executable: false,
-                    },
-                ]
-            })
-            .collect()
+        vec![
+            KeepSpec {
+                glob: "**/release/*".to_owned(),
+                executable: true,
+            },
+            KeepSpec {
+                glob: "**/release/*.{dylib,so,dll}".to_owned(),
+                executable: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn keeps_release_binaries_of_a_nested_target_dir() {
+        // `CARGO_TARGET_DIR=target/nix/<toolchain>`, as some Nix dev shells set it.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let exe = if cfg!(windows) { "bmux.exe" } else { "bmux" };
+        let nested = target.join("nix/abc-rust-default-1.99.1");
+        write(&nested.join("release").join(exe), 10, true);
+        write(&nested.join("release/libplugin.dylib"), 10, false);
+        write(&nested.join("release/bmux.d"), 5, false);
+        write(
+            &nested.join("aarch64-apple-darwin/release").join(exe),
+            10,
+            true,
+        );
+        write(
+            &nested.join("aarch64-apple-darwin/release/deps").join(exe),
+            10,
+            true,
+        );
+        write(&nested.join("debug").join(exe), 10, true);
+        write(&nested.join("CACHEDIR.TAG"), 5, false);
+
+        let keeper = Keeper::new(&rust_defaults()).unwrap();
+        let trimmed = trim(&target, &keeper, &CancelToken::new(), &mut |_| {}).unwrap();
+
+        let mut kept: Vec<String> = trimmed
+            .kept
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        kept.sort();
+        let base = "nix/abc-rust-default-1.99.1";
+        assert_eq!(
+            kept,
+            [
+                format!("{base}/aarch64-apple-darwin/release/{exe}"),
+                format!("{base}/release/{exe}"),
+                format!("{base}/release/libplugin.dylib"),
+            ]
+        );
+        assert!(!nested.join("debug").exists());
+        assert!(!nested.join("aarch64-apple-darwin/release/deps").exists());
     }
 
     #[test]

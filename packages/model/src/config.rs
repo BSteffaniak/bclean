@@ -419,7 +419,7 @@ pub enum ActionSpec {
 /// Files a [`ActionSpec::Trim`] keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeepSpec {
-    /// Glob relative to the trimmed directory (`release/*`, `*/release/*.dylib`): `*` stays
+    /// Glob relative to the trimmed directory (`release/*`, `**/release/*.dylib`): `*` stays
     /// within one path component, `**` crosses them, `{a,b}` alternates.
     pub glob: String,
     /// Only executable files: the execute bit on Unix, `.exe` on Windows.

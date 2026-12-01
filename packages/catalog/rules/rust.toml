@@ -9,12 +9,11 @@ ephemeral = { kind = "BUILD_ARTIFACT", regen_cost = "CHEAP" }
 stale = { project_idle = "30d" }
 action = { kind = "COMMAND", run = "cargo clean", cwd = "{parent}", fallback = "DELETE" }
 # Inside `[trim]` paths, only the runnable outputs survive: release binaries (also of
-# cross-compiled targets) and the dynamic libraries next to them.
+# cross-compiled targets) and the dynamic libraries next to them, at any depth, so a
+# `CARGO_TARGET_DIR` nested in target/ (`target/nix/<toolchain>/<triple>/release`) keeps them too.
 keep = [
-    { glob = "release/*", executable = true },
-    { glob = "*/release/*", executable = true },
-    { glob = "release/*.{dylib,so,dll}" },
-    { glob = "*/release/*.{dylib,so,dll}" },
+    { glob = "**/release/*", executable = true },
+    { glob = "**/release/*.{dylib,so,dll}" },
 ]
 # What Cargo and its usual companions create in target/. Profile and target-triple directories
 # (custom ones included) are recognized by the markers Cargo leaves in them; anything else (a
