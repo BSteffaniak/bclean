@@ -2,7 +2,7 @@
 //! [`DaemonBackend`] (IPC client; trees are loaded from snapshot files, never sent over the
 //! socket).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -81,6 +81,26 @@ fn to_clean_plan(id: u64, request_id: u64, plan: &Plan, blocked: &[Option<String
             })
             .collect(),
     }
+}
+
+/// Filters a stored `actions_plan` down to the non-blocked items still present in the UI's
+/// `plan` (respecting both preflight blocks and user deselections), and returns the mapping
+/// from each retained item's execution index back to its index in `plan.items`.
+fn filter_plan_for_execution(actions_plan: &mut Plan, plan: &CleanPlan) -> Vec<usize> {
+    let included: BTreeSet<&Path> = plan
+        .items
+        .iter()
+        .filter(|i| i.blocked.is_none())
+        .map(|i| i.path.as_path())
+        .collect();
+    actions_plan
+        .items
+        .retain(|i| included.contains(i.path.as_path()));
+    actions_plan
+        .items
+        .iter()
+        .filter_map(|i| plan.items.iter().position(|p| p.path == i.path))
+        .collect()
 }
 
 fn item_outcome(result: &ItemResult) -> bclean_tui::ItemOutcome {
@@ -396,19 +416,7 @@ impl Backend for LocalBackend {
             sink.send(BackendEvent::Error(format!("unknown plan {}", plan.id)));
             return;
         };
-        // Drop items the user saw as blocked.
-        let blocked: Vec<PathBuf> = plan
-            .items
-            .iter()
-            .filter(|i| i.blocked.is_some())
-            .map(|i| i.path.clone())
-            .collect();
-        actions_plan.items.retain(|i| !blocked.contains(&i.path));
-        let index_of: Vec<usize> = actions_plan
-            .items
-            .iter()
-            .filter_map(|i| plan.items.iter().position(|p| p.path == i.path))
-            .collect();
+        let index_of = filter_plan_for_execution(&mut actions_plan, &plan);
         let journal = engine.journal_path().display().to_string();
         self.handle.spawn(async move {
             let started = Instant::now();
@@ -924,18 +932,7 @@ impl Backend for DaemonBackend {
                 .send(BackendEvent::Error(format!("unknown plan {}", plan.id)));
             return;
         };
-        let blocked: Vec<PathBuf> = plan
-            .items
-            .iter()
-            .filter(|i| i.blocked.is_some())
-            .map(|i| i.path.clone())
-            .collect();
-        actions_plan.items.retain(|i| !blocked.contains(&i.path));
-        let index_of: Vec<usize> = actions_plan
-            .items
-            .iter()
-            .filter_map(|i| plan.items.iter().position(|p| p.path == i.path))
-            .collect();
+        let index_of = filter_plan_for_execution(&mut actions_plan, &plan);
         let shared = Arc::clone(&self.shared);
         self.with_client("clean", move |mut client, sink| async move {
             let started = Instant::now();
@@ -996,5 +993,72 @@ impl Backend for DaemonBackend {
             }
             Ok(())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bclean_model::ActionSpec;
+
+    fn actions_item(id: u64, path: &str) -> bclean_actions::PlanItem {
+        bclean_actions::PlanItem {
+            id,
+            path: PathBuf::from(path),
+            kind: None,
+            size: 100,
+            action: ActionSpec::Trash,
+            rule_id: None,
+            category: None,
+            reason: "test".to_owned(),
+            entries: None,
+        }
+    }
+
+    fn tui_item(path: &str, blocked: Option<&str>) -> bclean_tui::PlanItem {
+        bclean_tui::PlanItem {
+            path: PathBuf::from(path),
+            action: ActionSpec::Trash,
+            estimated_bytes: 100,
+            blocked: blocked.map(str::to_owned),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn filter_plan_drops_deselected_and_blocked_items() {
+        let mut actions_plan = Plan {
+            items: vec![
+                actions_item(0, "/tmp/keep-a"),
+                actions_item(1, "/tmp/deselected"),
+                actions_item(2, "/tmp/blocked"),
+                actions_item(3, "/tmp/keep-b"),
+            ],
+            ..Plan::default()
+        };
+        // Simulate TUI removing `/tmp/deselected` via `included()` while `/tmp/blocked`
+        // remains in `plan.items` marked as blocked.
+        let clean_plan = CleanPlan {
+            id: 1,
+            request_id: 1,
+            items: vec![
+                tui_item("/tmp/keep-a", None),
+                tui_item("/tmp/blocked", Some("in use")),
+                tui_item("/tmp/keep-b", None),
+            ],
+        };
+
+        let index_of = filter_plan_for_execution(&mut actions_plan, &clean_plan);
+
+        let kept: Vec<&Path> = actions_plan
+            .items
+            .iter()
+            .map(|i| i.path.as_path())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![Path::new("/tmp/keep-a"), Path::new("/tmp/keep-b")]
+        );
+        assert_eq!(index_of, vec![0, 2]);
     }
 }
