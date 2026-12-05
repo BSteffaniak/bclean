@@ -1844,10 +1844,16 @@ impl Engine {
 
     /// Why `path`, to be cleaned with `action`, is in use right now, if it is:
     ///
-    /// * a process runs inside it (a database kept in `target/`), however idle, unless inside
-    ///   a part the action keeps, or
+    /// * a process runs inside it (a database kept in `target/`) or runs a program from it,
+    ///   however idle, unless inside a part the action keeps, or
     /// * a process doing something (not an idle shell, git UI, or agent session left open:
-    ///   see [`bclean_actions::busy::ActivitySampler`]) works inside its project.
+    ///   see [`bclean_actions::busy::ActivitySampler`]) works inside its project, other than
+    ///   one running a program from `path` that the action keeps.
+    ///
+    /// A tool built in its own repository and run from there all day (`bcode` from
+    /// `bcode/target/release`, a dev server) uses some CPU now and then; counted as work on
+    /// the project, it kept the project's build output in use for as long as it ran, though
+    /// trimming keeps the very binary it runs.
     ///
     /// The process list is refreshed at most every [`IN_USE_TTL`].
     #[must_use]
@@ -1866,9 +1872,18 @@ impl Engine {
             home.as_deref(),
             bclean_staleness::DEFAULT_PROJECT_MARKERS,
         )?;
+        let kept = kept_globs(action);
         processes
             .iter()
-            .find(|p| p.active && !p.shell && p.cwd.starts_with(&project))
+            .find(|p| {
+                p.active
+                    && !p.shell
+                    && p.cwd.starts_with(&project)
+                    && !p.exe.as_ref().is_some_and(|exe| {
+                        exe.strip_prefix(&path)
+                            .is_ok_and(|rel| is_kept(kept.as_ref(), rel))
+                    })
+            })
             .map(|p| format!("{} is working in {}", p.name, p.cwd.display()))
     }
 
@@ -1877,29 +1892,21 @@ impl Engine {
     #[must_use]
     pub fn running_inside(&self, path: &Path, action: &ActionSpec) -> Option<String> {
         let path = firmlinked(path);
-        let kept = match action {
-            ActionSpec::Trim { keep } => keep
-                .iter()
-                .filter_map(|k| globset::Glob::new(&k.glob).ok())
-                .fold(globset::GlobSetBuilder::new(), |mut set, glob| {
-                    set.add(glob);
-                    set
-                })
-                .build()
-                .ok(),
-            _ => None,
-        };
-        self.processes()
-            .iter()
-            .find(|p| {
-                p.cwd.strip_prefix(&path).is_ok_and(|rel| {
-                    !kept.as_ref().is_some_and(|kept| {
-                        rel.ancestors()
-                            .any(|dir| !dir.as_os_str().is_empty() && kept.is_match(dir))
-                    })
-                })
+        let kept = kept_globs(action);
+        let processes = self.processes();
+        let inside = processes.iter().find_map(|p| {
+            let rel = p.cwd.strip_prefix(&path).ok()?;
+            (!is_kept(kept.as_ref(), rel))
+                .then(|| format!("{} runs inside it ({})", p.name, p.cwd.display()))
+        });
+        inside.or_else(|| {
+            processes.iter().find_map(|p| {
+                let exe = p.exe.as_ref()?;
+                let rel = exe.strip_prefix(&path).ok()?;
+                (!is_kept(kept.as_ref(), rel))
+                    .then(|| format!("{} runs from it ({})", p.name, exe.display()))
             })
-            .map(|p| format!("{} runs inside it ({})", p.name, p.cwd.display()))
+        })
     }
 
     fn processes(&self) -> Arc<Vec<RunningProcess>> {
@@ -1918,6 +1925,7 @@ impl Engine {
                     shell: p.is_shell(),
                     name: p.name,
                     cwd: firmlinked(&p.cwd),
+                    exe: p.exe.as_deref().map(firmlinked),
                     active,
                 })
                 .collect(),
@@ -2456,9 +2464,34 @@ struct Working {
 struct RunningProcess {
     name: String,
     cwd: PathBuf,
+    /// Executable, where known.
+    exe: Option<PathBuf>,
     shell: bool,
     /// Used CPU since the previous sample.
     active: bool,
+}
+
+/// What cleaning with `action` keeps (a trim's `keep` globs), as a glob set.
+fn kept_globs(action: &ActionSpec) -> Option<globset::GlobSet> {
+    let ActionSpec::Trim { keep } = action else {
+        return None;
+    };
+    keep.iter()
+        .filter_map(|k| globset::Glob::new(&k.glob).ok())
+        .fold(globset::GlobSetBuilder::new(), |mut set, glob| {
+            set.add(glob);
+            set
+        })
+        .build()
+        .ok()
+}
+
+/// Whether `rel` (inside the cleaned item) lies in, or is, something `kept` matches.
+fn is_kept(kept: Option<&globset::GlobSet>, rel: &Path) -> bool {
+    kept.is_some_and(|kept| {
+        rel.ancestors()
+            .any(|dir| !dir.as_os_str().is_empty() && kept.is_match(dir))
+    })
 }
 
 /// How long [`Engine::in_use`] reuses a process listing.

@@ -126,6 +126,8 @@ pub struct WorkingProcess {
     pub name: String,
     /// Current working directory.
     pub cwd: PathBuf,
+    /// Executable path, where the platform reports it.
+    pub exe: Option<PathBuf>,
     /// CPU time used so far (user and system), where the platform reports it.
     pub cpu_ns: Option<u64>,
 }
@@ -178,8 +180,11 @@ impl ActivitySampler {
             .map(|p| {
                 let active = match (p.cpu_ns, before.get(&p.pid)) {
                     (Some(now), Some(before)) => now.saturating_sub(*before) >= budget,
-                    // New since the previous sample: started recently, so doing something.
-                    (Some(_), None) | (None, _) => true,
+                    // New since the previous sample: all its CPU time falls in the interval.
+                    // (Counting every new process as active kept projects with a polling
+                    // loop, a `sleep 10` started every ten seconds, in use forever.)
+                    (Some(now), None) => now >= budget,
+                    (None, _) => true,
                 };
                 (p, active)
             })
@@ -254,10 +259,12 @@ mod platform {
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_default();
                 let cpu_ns = cpu_ns(&entry.path());
+                let exe = std::fs::read_link(entry.path().join("exe")).ok();
                 Some(WorkingProcess {
                     pid,
                     name,
                     cwd,
+                    exe,
                     cpu_ns,
                 })
             })
@@ -286,6 +293,7 @@ mod platform {
                     pid: upid,
                     name: name_of(pid),
                     cwd,
+                    exe: exe_of(pid),
                     cpu_ns: cpu_ns(pid),
                 })
             })
@@ -372,6 +380,16 @@ mod platform {
             }
             (info.numer, info.denom)
         })
+    }
+
+    fn exe_of(pid: libc::c_int) -> Option<PathBuf> {
+        let mut buf = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let len = u32::try_from(buf.len()).ok()?;
+        // SAFETY: `buf` is valid for `len` writable bytes; proc_pidpath writes at most that.
+        let written = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), len) };
+        let written = usize::try_from(written).ok().filter(|&n| n > 0)?;
+        buf.truncate(written);
+        Some(PathBuf::from(String::from_utf8(buf).ok()?))
     }
 
     fn name_of(pid: libc::c_int) -> String {
@@ -480,6 +498,33 @@ mod tests {
         let mut sampler = ActivitySampler::default();
         let _ = sampler.sample();
         std::thread::sleep(Duration::from_millis(300));
+        let sample = sampler.sample();
+        sleeper.kill().ok();
+        spinner.kill().ok();
+        sleeper.wait().ok();
+        spinner.wait().ok();
+        let active = |pid: u32| sample.iter().find(|(p, _)| p.pid == pid).map(|(_, a)| *a);
+        assert_eq!(active(sleeper.id()), Some(false));
+        assert_eq!(active(spinner.id()), Some(true));
+    }
+
+    /// A process started since the previous sample is active only if it used the CPU: a
+    /// polling loop's fresh `sleep` is not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn new_processes_are_active_only_when_busy() {
+        let mut sampler = ActivitySampler::default();
+        let _ = sampler.sample();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let mut spinner = std::process::Command::new("sh")
+            .args(["-c", "while :; do :; done"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
         let sample = sampler.sample();
         sleeper.kill().ok();
         spinner.kill().ok();

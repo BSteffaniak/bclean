@@ -168,6 +168,13 @@ alarms, and can auto-clean).
   (may hold hand-installed packages), trash, VM and container images. A user layer can set
   `[rules.<id>] auto = false`. Projects are the nearest directories holding a project
   marker (`.git`, `Cargo.toml`, `package.json`, ...), outside tool-managed trees.
+- Build output of a project in use is never safe: a process doing something (at least 5% of a
+  core since the previous sample; shells and programs left open don't count) works in the
+  project, or any process works inside the item or runs a program from it. A program run from
+  the item that the clean keeps (a trimmed `target/` keeps `release/*`) does not count: tools
+  built in their own repository and run from there all day kept it in use for good. A process
+  started since the previous sample counts only if it used the CPU (a polling loop's `sleep`
+  does not).
 - Volume composition matches roots to volumes by device id; the forecast is a least-squares
   trend over the last 7 days of samples (shown after 6 hours of history).
 - TUI backends refresh the summary on tree, volume, and alert events, at most every 2 seconds.

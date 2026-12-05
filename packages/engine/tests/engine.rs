@@ -953,3 +953,55 @@ async fn summarized_directories_are_remeasured_at_most_once_per_interval() {
         .unwrap();
     assert!(nm_size(&engine) > first);
 }
+
+/// A program built in its own project and run from there (a tool used all day) does not keep
+/// the project's build output in use when cleaning keeps it, as a trim does; cleaning that
+/// deletes it does count as in use.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn programs_run_from_kept_build_output_do_not_hold_their_project() {
+    use bclean_model::{ActionSpec, KeepSpec};
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_dir, root, engine) = setup("").await;
+    let project = root.join("tool");
+    write(&project.join("Cargo.toml"), 10);
+    let release = project.join("target/release");
+    std::fs::create_dir_all(&release).unwrap();
+    let exe = release.join("tool");
+    std::fs::copy("/usr/bin/yes", &exe).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS kills copies of system binaries until they are signed again.
+    #[cfg(target_os = "macos")]
+    assert!(
+        std::process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Busy, so it counts as doing something in the project.
+    let mut tool = std::process::Command::new(&exe)
+        .current_dir(&project)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let target = project.join("target");
+    let trim = ActionSpec::Trim {
+        keep: vec![KeepSpec {
+            glob: "**/release/*".to_owned(),
+            executable: true,
+        }],
+    };
+    let trimmed = engine.in_use(&target, &trim);
+    let deleted = engine.in_use(&target, &ActionSpec::Delete);
+    tool.kill().ok();
+    tool.wait().ok();
+    assert!(trimmed.is_none(), "{trimmed:?}");
+    assert!(
+        deleted
+            .as_deref()
+            .is_some_and(|why| why.contains("runs from it")),
+        "{deleted:?}"
+    );
+}
