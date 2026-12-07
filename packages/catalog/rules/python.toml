@@ -21,6 +21,27 @@ action = { kind = "DELETE" }
 name = [".venv", "venv", "env", ".env", "virtualenv", ".virtualenv"]
 contains_any = ["pyvenv.cfg"]
 
+# A lockfile pins every package, so the tooling recreates the environment exactly.
+[rules.python_venv_locked]
+category = "python"
+description = "Python virtual environment of a project with a lockfile; `uv sync` (or `poetry install`, `pdm sync`, ...) recreates it exactly"
+auto = true
+confidence = "HIGH"
+priority = 10
+ephemeral = { kind = "DEPENDENCIES", regen_cost = "NETWORK" }
+stale = { project_idle = "30d" }
+action = { kind = "DELETE" }
+[rules.python_venv_locked.match]
+name = [".venv", "venv", "env", ".env", "virtualenv", ".virtualenv"]
+contains_any = ["pyvenv.cfg"]
+sibling_any = [
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "Pipfile.lock",
+    "pixi.lock",
+]
+
 [rules.pytest_cache]
 category = "python"
 description = "pytest cache (.pytest_cache/, marked with CACHEDIR.TAG)"

@@ -146,6 +146,21 @@ path = [
     "%LOCALAPPDATA%/pnpm/store",
 ]
 
+# A store (or metadata cache) configured inside the project (`store-dir=.pnpm-store`): installed
+# node_modules hard-link into it, so they keep working without it, and pnpm refetches on install.
+[rules.pnpm_project_store]
+category = "node"
+description = "pnpm store or cache kept inside the project (.pnpm-store/, .pnpm-cache/); refetched on install"
+auto = true
+confidence = "HIGH"
+ephemeral = { kind = "PACKAGE_CACHE", regen_cost = "NETWORK" }
+stale = { project_idle = "30d" }
+action = { kind = "DELETE" }
+[rules.pnpm_project_store.match]
+name = [".pnpm-store", ".pnpm-cache"]
+sibling_any = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]
+not_under = ["**/node_modules/**"]
+
 [rules.yarn_cache]
 category = "node"
 description = "Yarn global cache"

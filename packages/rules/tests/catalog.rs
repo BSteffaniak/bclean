@@ -121,3 +121,58 @@ fn builtin_spot_checks() {
         assert!(winner(&set, "/home/u/Library/Caches", "SomeRandomApp", &[]).is_some());
     }
 }
+
+/// Project-local stores, venvs with a lockfile, and Cargo output away from its `Cargo.toml` are
+/// recognized by specific (automatic) rules, not only the generic `gitignored` and
+/// `cachedir_tag` guesses.
+#[test]
+fn project_local_caches_have_specific_rules() {
+    let config = Config {
+        rules: bclean_catalog::all_rules().unwrap(),
+        ..Config::default()
+    };
+    let set = RuleSet::compile(&config, &expander()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    for (sub, marker) in [
+        (".venv", "pyvenv.cfg"),
+        ("target", ".rustc_info.json"),
+        ("target", "CACHEDIR.TAG"),
+    ] {
+        std::fs::create_dir_all(tmp.path().join(sub)).unwrap();
+        std::fs::write(tmp.path().join(sub).join(marker), "").unwrap();
+    }
+
+    assert_eq!(
+        winner(&set, dir, ".venv", &["pyproject.toml", "uv.lock"]).as_deref(),
+        Some("python_venv_locked")
+    );
+    assert_eq!(
+        winner(&set, dir, ".venv", &["pyproject.toml"]).as_deref(),
+        Some("python_venv"),
+        "without a lockfile, a venv stays manual"
+    );
+    assert_eq!(
+        winner(&set, dir, "target", &["README.md"]).as_deref(),
+        Some("cargo_target_stray")
+    );
+    assert_eq!(
+        winner(&set, dir, "target", &["Cargo.toml"]).as_deref(),
+        Some("cargo_target")
+    );
+    assert_eq!(
+        winner(&set, "/w/api", ".pnpm-store", &["package.json"]).as_deref(),
+        Some("pnpm_project_store")
+    );
+    assert_eq!(
+        winner(&set, "/w/api", ".pnpm-cache", &["pnpm-lock.yaml"]).as_deref(),
+        Some("pnpm_project_store")
+    );
+    for id in [
+        "python_venv_locked",
+        "cargo_target_stray",
+        "pnpm_project_store",
+    ] {
+        assert!(config.rules[id].auto, "{id} is automatic");
+    }
+}

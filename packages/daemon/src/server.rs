@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use bclean_protocol::{
     ClientFrame, Endpoint, Event, FrameReader, FrameWriter, PROTOCOL_VERSION, RemoteError, Request,
-    Response, ServerFrame, ServerHello, Topic,
+    Response, ServerFrame, ServerHello, Topic, TransportError,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -183,13 +183,21 @@ impl<H: Handler> Server<H> {
                 }
                 other => self.handler.handle(other).await,
             };
-            if writer
-                .lock()
-                .await
-                .write(&ServerFrame::Response { id, result })
-                .await
-                .is_err()
-            {
+            let mut writer = writer.lock().await;
+            let sent = match writer.write(&ServerFrame::Response { id, result }).await {
+                // Too large to send: tell the client, rather than dropping the connection.
+                Err(e @ TransportError::FrameTooLarge(_)) => {
+                    log::warn!("failed to send a response to a client: {e}");
+                    let reply = ServerFrame::Response {
+                        id,
+                        result: Err(RemoteError::new("RESPONSE_TOO_LARGE", e.to_string())),
+                    };
+                    writer.write(&reply).await
+                }
+                other => other,
+            };
+            if let Err(e) = sent {
+                log::warn!("failed to send a response to a client: {e}");
                 break;
             }
         }

@@ -16,7 +16,10 @@ use tokio::io::{
 };
 
 /// Maximum accepted frame size (bytes, excluding the newline).
-pub const MAX_FRAME_BYTES: usize = 64 << 20;
+///
+/// Large: the classifications of a whole disk run to tens of thousands of items (a Python
+/// monorepo alone has as many `__pycache__` directories), at a few kilobytes each.
+pub const MAX_FRAME_BYTES: usize = 1 << 30;
 
 /// Errors from the transport layer.
 #[derive(Debug, thiserror::Error)]
