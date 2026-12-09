@@ -718,6 +718,7 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
         generated_at: 1_700_000_000,
         safe_after_secs: None,
         volumes: vec![VolumeSummary {
+            safe: 0,
             stats: volume,
             indexed: 600 << 30,
             reclaimable: 80 << 30,
@@ -730,6 +731,9 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
         }],
         roots: Vec::new(),
         reclaimable: ReclaimSummary {
+            in_use: 0,
+            recent: 0,
+            windows: Vec::new(),
             total: 800,
             items: 2,
             safe: 500,
@@ -762,6 +766,7 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
         }],
         top_items: sample_items(),
         projects: vec![ProjectSummary {
+            safe: 0,
             path: PathBuf::from("/r/c"),
             bytes: 500,
             items: 1,
@@ -803,6 +808,8 @@ fn sample_items() -> Vec<bclean_model::DashboardItem> {
     use bclean_model::{DashboardItem, EphemeralKind};
     vec![
         DashboardItem {
+            status: bclean_model::ItemStatus::Safe,
+            note: None,
             path: PathBuf::from("/r/c/target"),
             size: 500,
             category: Some("rust".into()),
@@ -814,6 +821,8 @@ fn sample_items() -> Vec<bclean_model::DashboardItem> {
             active: false,
         },
         DashboardItem {
+            status: bclean_model::ItemStatus::Review,
+            note: None,
             path: PathBuf::from("/r/b"),
             size: 300,
             category: None,

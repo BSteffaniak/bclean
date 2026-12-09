@@ -2,12 +2,13 @@
 
 use std::cmp::Ordering;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bclean_actions::protect::expand_tilde;
 use bclean_actions::{Candidate, ExecutionReport, ItemOutcome, Plan};
 use bclean_model::{
-    ActionSpec, AlertEvent, BudgetSpec, PolicyMode, SelectOrder, SelectSpec, VolumeStats,
+    ActionSpec, AlertEvent, BudgetSpec, Classification, PolicyMode, SelectOrder, SelectSpec,
+    VolumeStats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,46 +44,7 @@ pub fn select<'a>(
     let mut eligible: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| {
-            let class = &c.classification;
-            if matches!(class.action, ActionSpec::Report) {
-                return false;
-            }
-            if select
-                .ephemeral
-                .is_some_and(|e| e != class.ephemeral.is_some())
-            {
-                return false;
-            }
-            if select.stale.is_some_and(|s| s != class.staleness.stale) {
-                return false;
-            }
-            // Build output of a project still in use stays, unless fresh items are asked for.
-            if select.stale.is_none() && class.staleness.project_scoped && !class.staleness.stale {
-                return false;
-            }
-            if select.auto_only && !class.auto {
-                return false;
-            }
-            if !select.rules.is_empty()
-                && !class
-                    .rule_id
-                    .as_ref()
-                    .is_some_and(|r| select.rules.contains(r))
-            {
-                return false;
-            }
-            if !select.categories.is_empty()
-                && !class
-                    .category
-                    .as_ref()
-                    .is_some_and(|cat| select.categories.contains(cat))
-            {
-                return false;
-            }
-            if class.size < select.min_size.bytes() {
-                return false;
-            }
-            if !roots.is_empty() && !roots.iter().any(|r| c.path.starts_with(r)) {
+            if !passes(select, &roots, &c.path, &c.classification, false) {
                 return false;
             }
             if let Some((target, all)) = volume {
@@ -124,6 +86,69 @@ pub fn select<'a>(
         }
     }
     chosen
+}
+
+/// Whether [`select`] would take `class` at `path` (ignoring volume and budget), or, with
+/// `assume_stale`, would take it once it is stale: what a shorter idle window makes it.
+#[must_use]
+pub fn selectable(
+    select: &SelectSpec,
+    path: &Path,
+    class: &Classification,
+    assume_stale: bool,
+) -> bool {
+    let roots: Vec<PathBuf> = select.roots.iter().map(|r| expand_tilde(r)).collect();
+    passes(select, &roots, path, class, assume_stale)
+}
+
+/// [`select`]'s filters other than the volume, with `roots` expanded.
+fn passes(
+    select: &SelectSpec,
+    roots: &[PathBuf],
+    path: &Path,
+    class: &Classification,
+    assume_stale: bool,
+) -> bool {
+    let stale = assume_stale || class.staleness.stale;
+    if matches!(class.action, ActionSpec::Report) {
+        return false;
+    }
+    if select
+        .ephemeral
+        .is_some_and(|e| e != class.ephemeral.is_some())
+    {
+        return false;
+    }
+    if select.stale.is_some_and(|s| s != stale) {
+        return false;
+    }
+    // Build output of a project still in use stays, unless fresh items are asked for.
+    if select.stale.is_none() && class.staleness.project_scoped && !stale {
+        return false;
+    }
+    if select.auto_only && !class.auto {
+        return false;
+    }
+    if !select.rules.is_empty()
+        && !class
+            .rule_id
+            .as_ref()
+            .is_some_and(|r| select.rules.contains(r))
+    {
+        return false;
+    }
+    if !select.categories.is_empty()
+        && !class
+            .category
+            .as_ref()
+            .is_some_and(|cat| select.categories.contains(cat))
+    {
+        return false;
+    }
+    if class.size < select.min_size.bytes() {
+        return false;
+    }
+    roots.is_empty() || roots.iter().any(|r| path.starts_with(r))
 }
 
 fn compare(order: SelectOrder, a: &Candidate, b: &Candidate) -> Ordering {

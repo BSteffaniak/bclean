@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use bclean_model::{AlertEvent, Classification, DashboardSummary, VolumeStats};
+use bclean_model::{
+    AlertEvent, Classification, DashboardItem, DashboardSummary, SizeHistory, VolumeStats,
+};
 use serde::{Deserialize, Serialize};
 
 /// Frames sent by clients.
@@ -199,6 +201,42 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         safe_after_secs: Option<u64>,
     },
+    /// What "clean safe" selects at an idle window: exactly the paths the dashboard for the
+    /// same roots and window counts as safe, computed now.
+    SafePaths {
+        /// Extra roots to include, if loaded (as for [`Request::Dashboard`]).
+        #[serde(default)]
+        roots: Vec<PathBuf>,
+        /// Only include roots on the filesystems of `roots` (`-x`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        one_filesystem: bool,
+        /// Idle window (`None`: each rule's thresholds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safe_after_secs: Option<u64>,
+    },
+    /// Every reclaimable item under a directory as the dashboard for the same roots and
+    /// window judges it (safe, in use, recent, or needs review), largest first.
+    Statuses {
+        /// Extra roots to include, if loaded (as for [`Request::Dashboard`]).
+        #[serde(default)]
+        roots: Vec<PathBuf>,
+        /// Only include roots on the filesystems of `roots` (`-x`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        one_filesystem: bool,
+        /// Idle window (`None`: each rule's thresholds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safe_after_secs: Option<u64>,
+        /// Only items under this directory (`None`: all).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under: Option<PathBuf>,
+    },
+    /// Size history of directories, with the cleans recorded in the same period.
+    SizeHistory {
+        /// Absolute directory paths.
+        paths: Vec<PathBuf>,
+        /// Start of the period (Unix seconds).
+        since: i64,
+    },
     /// Subscribe this connection to event topics.
     Subscribe {
         /// Topics.
@@ -323,6 +361,18 @@ pub enum Response {
     },
     /// Reply to [`Request::Dashboard`].
     Dashboard(Box<DashboardSummary>),
+    /// Reply to [`Request::SafePaths`]: largest first.
+    Paths {
+        /// Absolute paths.
+        paths: Vec<PathBuf>,
+    },
+    /// Reply to [`Request::Statuses`]: largest first.
+    Items {
+        /// The items.
+        items: Vec<DashboardItem>,
+    },
+    /// Reply to [`Request::SizeHistory`].
+    SizeHistory(Box<SizeHistory>),
     /// Reply to [`Request::Scan`], [`Request::Snapshot`], and [`Request::Rescan`] without
     /// `expand`.
     Snapshot(SnapshotRef),

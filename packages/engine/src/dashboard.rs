@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use bclean_actions::{Candidate, JournalOutcome, PerformedAction};
+use bclean_actions::{JournalOutcome, PerformedAction};
 use bclean_model::{
-    ActivitySummary, BudgetSpec, CategoryBucket, Classification, DashboardItem, DashboardSummary,
-    EphemeralKind, GrowthItem, KindBucket, LastAction, ProjectSummary, RootSummary, SelectSpec,
-    Severity, VolumeStats, VolumeSummary,
+    ActivitySummary, CategoryBucket, Classification, CleanEvent, DashboardItem, DashboardSummary,
+    EphemeralKind, GrowthItem, ItemStatus, KindBucket, LastAction, PathSeries, ProjectSummary,
+    RootSummary, SAFE_AFTER_STEPS, SelectSpec, Severity, SizeHistory, VolumeStats, VolumeSummary,
+    WindowTotal,
 };
 use bclean_staleness::unix_now;
-use bclean_tree::{NodeId, SizeMode, Tree};
+use bclean_tree::{NodeId, PathFinder, SizeMode, Tree};
 
 use crate::{Engine, Result};
 
@@ -107,52 +108,28 @@ impl Engine {
         safe_after: Option<std::time::Duration>,
     ) -> Result<DashboardSummary> {
         let now = unix_now();
-        let mut wanted: BTreeSet<PathBuf> = self.index_roots().into_iter().collect();
-        let extra: Vec<PathBuf> = extra_roots
-            .iter()
-            .filter_map(|root| std::path::absolute(root).ok())
-            .collect();
-        for root in &extra {
-            if let Some(loaded) = self.root_for(root) {
-                wanted.insert(loaded);
-            }
-        }
-        let in_scope =
-            |path: &Path| !one_filesystem || extra.iter().any(|e| same_filesystem(e, path));
-        wanted.retain(|root| in_scope(root));
-        self.await_trees(&wanted).await;
-        let scope = self.scoped_roots(&wanted, safe_after, now);
+        let window = safe_after.map(|d| d.as_secs());
+        let (scope, extra) = self.dashboard_scope(extra_roots, one_filesystem).await;
+        let items = collect_items(&scope);
+        let verdicts = self.verdicts(&scope, &items);
 
         let mut summary = DashboardSummary {
             generated_at: now,
-            safe_after_secs: safe_after.map(|d| d.as_secs()),
+            safe_after_secs: window,
             ..DashboardSummary::default()
         };
-        let items = collect_items(&scope);
-        let active: BTreeSet<PathBuf> = items
-            .iter()
-            .filter(|i| {
-                let staleness = &i.class.staleness;
-                if staleness.project_scoped {
-                    !staleness.stale || self.in_use(i.path, &i.class.action).is_some()
-                } else {
-                    self.running_inside(i.path, &i.class.action).is_some()
-                }
-            })
-            .map(|i| i.path.to_path_buf())
-            .collect();
-        let safe = safe_paths(&items, &active);
-        summarize_items(&mut summary, &items, &safe, &active, &scope);
+        summarize_items(&mut summary, &items, &verdicts, window, now, &scope);
+        let statuses: Vec<ItemStatus> = verdicts.iter().map(|v| v.status(window, now)).collect();
 
         let volumes = self.volumes().await.unwrap_or_default();
         for stats in volumes
             .into_iter()
-            .filter(|v| in_scope(Path::new(&v.mount_point)))
+            .filter(|v| in_scope(one_filesystem, &extra, Path::new(&v.mount_point)))
         {
             let trend = self.volume_trend(&stats, now).await;
             summary
                 .volumes
-                .push(volume_summary(stats, &scope, &items, &active, trend));
+                .push(volume_summary(stats, &scope, &items, &statuses, trend));
         }
         summary
             .volumes
@@ -164,6 +141,7 @@ impl Engine {
                 path: r.path.clone(),
                 size: r.tree.size(NodeId::ROOT, SizeMode::Allocated),
                 scanned_at: r.scanned_at,
+                refreshed_at: r.refreshed_at,
                 scanning: r.scanning,
             })
             .collect();
@@ -176,6 +154,157 @@ impl Engine {
         }
         summary.activity = self.activity(now).await;
         Ok(summary)
+    }
+
+    /// What "clean safe" selects at the idle window `safe_after` (`None`: each rule's
+    /// thresholds), largest first: exactly the paths [`Engine::dashboard`] counts as safe for
+    /// the same roots and window.
+    pub async fn safe_paths(
+        &self,
+        extra_roots: &[PathBuf],
+        one_filesystem: bool,
+        safe_after: Option<std::time::Duration>,
+    ) -> Vec<PathBuf> {
+        let now = unix_now();
+        let window = safe_after.map(|d| d.as_secs());
+        let (scope, _) = self.dashboard_scope(extra_roots, one_filesystem).await;
+        let items = collect_items(&scope);
+        let verdicts = self.verdicts(&scope, &items);
+        let mut safe: Vec<&Item<'_>> = items
+            .iter()
+            .zip(&verdicts)
+            .filter(|(_, v)| v.status(window, now) == ItemStatus::Safe)
+            .map(|(i, _)| i)
+            .collect();
+        safe.sort_by_key(|i| std::cmp::Reverse(i.class.size));
+        safe.into_iter().map(|i| i.path.to_path_buf()).collect()
+    }
+
+    /// Every reclaimable item under `under` (everything when `None`) as the dashboard judges
+    /// it at the idle window `safe_after`, largest first: what a map colors by status and
+    /// the review queue walks through.
+    pub async fn statuses(
+        &self,
+        extra_roots: &[PathBuf],
+        one_filesystem: bool,
+        safe_after: Option<std::time::Duration>,
+        under: Option<&Path>,
+    ) -> Vec<DashboardItem> {
+        let now = unix_now();
+        let window = safe_after.map(|d| d.as_secs());
+        let (scope, _) = self.dashboard_scope(extra_roots, one_filesystem).await;
+        let items: Vec<Item<'_>> = collect_items(&scope)
+            .into_iter()
+            .filter(|i| under.is_none_or(|u| i.path.starts_with(u)))
+            .collect();
+        let verdicts = self.verdicts(&scope, &items);
+        let mut out: Vec<DashboardItem> = items
+            .iter()
+            .zip(&verdicts)
+            .map(|(item, verdict)| dashboard_item(item, verdict, verdict.status(window, now), now))
+            .collect();
+        out.sort_by_key(|i| std::cmp::Reverse(i.size));
+        out
+    }
+
+    /// Size history of `paths` since `since`, with the cleans recorded meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// * [`crate::EngineError::History`] / [`crate::EngineError::Journal`] if history or the
+    ///   journal cannot be read
+    pub async fn size_history(&self, paths: &[PathBuf], since: i64) -> Result<SizeHistory> {
+        let history = self.inner.store.history();
+        let mut series = Vec::with_capacity(paths.len());
+        for path in paths {
+            let points = history
+                .size_series(path, since)
+                .await?
+                .into_iter()
+                .map(|p| (p.at, p.allocated))
+                .collect();
+            series.push(PathSeries {
+                path: path.clone(),
+                points,
+            });
+        }
+        let mut cleans: Vec<CleanEvent> = self
+            .journal(2_000)
+            .await?
+            .into_iter()
+            .filter(|e| e.at >= since && e.outcome == JournalOutcome::Done && e.undoes.is_none())
+            .map(|e| CleanEvent {
+                at: e.at,
+                freed: e
+                    .measured_freed
+                    .and_then(|m| u64::try_from(m).ok())
+                    .filter(|m| *m > 0)
+                    .unwrap_or(e.size),
+                path: e.path,
+            })
+            .collect();
+        cleans.sort_by_key(|c| c.at);
+        Ok(SizeHistory {
+            since,
+            series,
+            cleans,
+        })
+    }
+
+    /// The loaded roots a dashboard over the index roots plus `extra_roots` covers (see
+    /// [`Engine::dashboard`]), and `extra_roots` made absolute.
+    async fn dashboard_scope(
+        &self,
+        extra_roots: &[PathBuf],
+        one_filesystem: bool,
+    ) -> (Vec<ScopedRoot>, Vec<PathBuf>) {
+        let mut wanted: BTreeSet<PathBuf> = self.index_roots().into_iter().collect();
+        let extra: Vec<PathBuf> = extra_roots
+            .iter()
+            .filter_map(|root| std::path::absolute(root).ok())
+            .collect();
+        for root in &extra {
+            if let Some(loaded) = self.root_for(root) {
+                wanted.insert(loaded);
+            }
+        }
+        wanted.retain(|root| in_scope(one_filesystem, &extra, root));
+        self.await_trees(&wanted).await;
+        (self.scoped_roots(&wanted), extra)
+    }
+
+    /// Where each item stands, for every idle window.
+    fn verdicts(&self, scope: &[ScopedRoot], items: &[Item<'_>]) -> Vec<Verdict> {
+        let safe = SelectSpec::safe();
+        let home = self.inner.load.expander.home().map(Path::to_path_buf);
+        let mut projects: Vec<TreeProjects<'_>> = scope
+            .iter()
+            .map(|r| TreeProjects::new(&r.tree, home.as_deref()))
+            .collect();
+        items
+            .iter()
+            .map(|item| {
+                let class = item.class;
+                let staleness = &class.staleness;
+                let in_use = if staleness.project_scoped {
+                    let projects = &mut projects[item.root];
+                    self.in_use_with(item.path, &class.action, |_| projects.root_of(item.path))
+                } else {
+                    self.running_inside(item.path, &class.action)
+                };
+                Verdict {
+                    eligible: bclean_policy::selectable(&safe, item.path, class, true),
+                    in_use,
+                    forced: staleness
+                        .signals
+                        .iter()
+                        .find(|s| s.forces_stale)
+                        .map(|s| s.detail.clone()),
+                    rule_stale: staleness.stale,
+                    last_activity: staleness.last_activity,
+                }
+            })
+            .collect()
     }
 
     /// Waits (up to [`TREE_WAIT`]) for loaded roots among `wanted` whose tree is out for a
@@ -193,32 +322,21 @@ impl Engine {
         }
     }
 
-    /// Loaded roots among `wanted`, outermost first, with staleness judged against
-    /// `safe_after` (see [`judge_against`]) when it is given.
-    fn scoped_roots(
-        &self,
-        wanted: &BTreeSet<PathBuf>,
-        safe_after: Option<std::time::Duration>,
-        now: i64,
-    ) -> Vec<ScopedRoot> {
+    /// Loaded roots among `wanted`, outermost first.
+    fn scoped_roots(&self, wanted: &BTreeSet<PathBuf>) -> Vec<ScopedRoot> {
         let mut scope: Vec<ScopedRoot> = self
             .slots()
             .into_iter()
             .filter(|slot| wanted.contains(&slot.root))
             .filter_map(|slot| {
                 let state = slot.state.read();
-                let mut classes = state.classes.clone();
-                if let Some(window) = safe_after {
-                    for class in classes.values_mut() {
-                        judge_against(&mut class.staleness, window, now);
-                    }
-                }
                 Some(ScopedRoot {
                     logical: logical(&slot.root),
                     path: slot.root.clone(),
                     tree: state.tree.clone()?,
-                    classes,
+                    classes: state.classes.clone(),
                     scanned_at: state.scanned_at,
+                    refreshed_at: state.refreshed_at,
                     scanning: state.progress.is_some(),
                 })
             })
@@ -258,7 +376,7 @@ impl Engine {
         let mut out: BTreeMap<PathBuf, GrowthItem> = BTreeMap::new();
         for root in scope {
             for entry in self
-                .top_growth(&root.path, since, TOP_GROWTH)
+                .top_growth(&root.path, since, TOP_GROWTH * 4)
                 .await
                 .unwrap_or_default()
             {
@@ -269,24 +387,8 @@ impl Engine {
                 });
             }
         }
-        let mut out: Vec<GrowthItem> = out.into_values().filter(|g| g.delta() > 0).collect();
-        out.sort_by_key(|g| std::cmp::Reverse(g.delta()));
-        // Drop entries already explained by a listed descendant or ancestor with the same
-        // growth (rollups record every level of a growing path).
-        let mut kept: Vec<GrowthItem> = Vec::new();
-        for item in out {
-            let redundant = kept.iter().any(|k| {
-                (k.path.starts_with(&item.path) || item.path.starts_with(&k.path))
-                    && k.delta().abs_diff(item.delta()) <= item.delta().unsigned_abs() / 10
-            });
-            if !redundant {
-                kept.push(item);
-            }
-            if kept.len() == TOP_GROWTH {
-                break;
-            }
-        }
-        kept
+        let out: Vec<GrowthItem> = out.into_values().filter(|g| g.delta() > 0).collect();
+        collapse_growth(out)
     }
 
     /// Journal totals for the last week, alerts, and daemon health.
@@ -338,6 +440,36 @@ impl Engine {
     }
 }
 
+/// The [`TOP_GROWTH`] largest growths, without listing a directory and the one inside it that
+/// explains its growth: rollups record every level of a growing path, so `~/GitHub`,
+/// `~/GitHub/work`, and `~/GitHub/work/target` all grew.
+///
+/// * A directory around a listed one that grew more is left out (what else changed inside it
+///   netted out).
+/// * A directory inside a listed one that accounts for at least half its growth replaces it:
+///   the deeper path says where the space went.
+fn collapse_growth(mut growth: Vec<GrowthItem>) -> Vec<GrowthItem> {
+    growth.sort_by_key(|g| std::cmp::Reverse(g.delta()));
+    let mut kept: Vec<GrowthItem> = Vec::new();
+    for item in growth {
+        if kept.iter().any(|k| k.path.starts_with(&item.path)) {
+            continue;
+        }
+        if let Some(outer) = kept
+            .iter()
+            .position(|k| item.path.starts_with(&k.path) && item.delta() * 2 >= k.delta())
+        {
+            kept[outer] = item;
+            continue;
+        }
+        if kept.len() < TOP_GROWTH {
+            kept.push(item);
+        }
+    }
+    kept.sort_by_key(|g| std::cmp::Reverse(g.delta()));
+    kept
+}
+
 const fn severity_rank(severity: Severity) -> u8 {
     match severity {
         Severity::Info => 0,
@@ -346,17 +478,143 @@ const fn severity_rank(severity: Severity) -> u8 {
     }
 }
 
-/// Re-judges `staleness` against an idle `window` instead of its rule's thresholds: stale
-/// when a signal forces it (a merged branch), or when the item (build output: its project)
-/// has been idle at least `window`. No activity known keeps the verdict.
-fn judge_against(staleness: &mut bclean_model::Staleness, window: std::time::Duration, now: i64) {
-    if staleness.signals.iter().any(|s| s.forces_stale) {
-        staleness.stale = true;
-        return;
+/// Whether `path` is in the dashboard's scope: with `one_filesystem`, only what lies on the
+/// filesystem of one of `extra` (the browsed roots).
+fn in_scope(one_filesystem: bool, extra: &[PathBuf], path: &Path) -> bool {
+    !one_filesystem || extra.iter().any(|e| same_filesystem(e, path))
+}
+
+/// Where one item stands for "clean safe", at any idle window.
+#[derive(Debug, Clone)]
+struct Verdict {
+    /// An automatic clean takes it once it is stale ([`SelectSpec::safe`]).
+    eligible: bool,
+    /// What uses it right now: never selected while set.
+    in_use: Option<String>,
+    /// Detail of a signal that makes it stale whatever the window (a merged branch).
+    forced: Option<String>,
+    /// Stale by its rule's own thresholds.
+    rule_stale: bool,
+    /// Its (or its project's) last activity, judged against an idle window.
+    last_activity: Option<i64>,
+}
+
+impl Verdict {
+    /// Stale at the idle `window` (`None`: the rule's thresholds): forced, or idle at least
+    /// `window`. No known activity keeps the rule's verdict.
+    fn stale(&self, window: Option<u64>, now: i64) -> bool {
+        let Some(window) = window else {
+            return self.rule_stale;
+        };
+        if self.forced.is_some() {
+            return true;
+        }
+        self.last_activity.map_or(self.rule_stale, |last| {
+            u64::try_from(now.saturating_sub(last)).unwrap_or(0) >= window
+        })
     }
-    if let Some(last) = staleness.last_activity {
-        let idle = u64::try_from(now.saturating_sub(last)).unwrap_or(0);
-        staleness.stale = idle >= window.as_secs();
+
+    fn status(&self, window: Option<u64>, now: i64) -> ItemStatus {
+        if self.in_use.is_some() {
+            ItemStatus::InUse
+        } else if !self.stale(window, now) {
+            ItemStatus::Recent
+        } else if self.eligible {
+            ItemStatus::Safe
+        } else {
+            ItemStatus::Review
+        }
+    }
+
+    /// Detail for `status`: what uses it, what made it stale regardless of the window, or why
+    /// it needs a decision.
+    fn note(&self, status: ItemStatus, class: &Classification) -> Option<String> {
+        match status {
+            ItemStatus::InUse => self.in_use.clone(),
+            ItemStatus::Safe => self.forced.clone(),
+            ItemStatus::Recent => None,
+            ItemStatus::Review => Some(
+                if matches!(class.action, bclean_model::ActionSpec::Report) {
+                    "report only: cleaning it is up to you"
+                } else if class.ephemeral.is_none() {
+                    "durable data: not regenerable"
+                } else if !class.auto {
+                    "its rule never cleans automatically"
+                } else {
+                    "too small to clean automatically"
+                }
+                .to_owned(),
+            ),
+        }
+    }
+}
+
+/// Project roots found in a root's in-memory tree the way
+/// [`bclean_staleness::find_project_root`] finds them on disk (from the path up, below home:
+/// the nearest directory holding `.git`, else the nearest holding a project manifest), without
+/// a syscall: the dashboard asks for tens of thousands of items.
+struct TreeProjects<'a> {
+    tree: &'a Tree,
+    finder: PathFinder<'a>,
+    home: Option<NodeId>,
+    /// Per directory: the nearest `.git` holder and the nearest manifest holder at or above.
+    memo: BTreeMap<NodeId, (Option<NodeId>, Option<NodeId>)>,
+}
+
+impl<'a> TreeProjects<'a> {
+    fn new(tree: &'a Tree, home: Option<&Path>) -> Self {
+        let mut finder = PathFinder::new(tree);
+        let home = home.and_then(|h| finder.find(h));
+        Self {
+            tree,
+            finder,
+            home,
+            memo: BTreeMap::new(),
+        }
+    }
+
+    fn root_of(&mut self, path: &Path) -> Option<PathBuf> {
+        let node = self.finder.find(path)?;
+        let (git, manifest) = self.lookup(node);
+        git.or(manifest)
+            .map(|id| crate::firmlinked(&self.tree.path(id)))
+    }
+
+    fn lookup(&mut self, node: NodeId) -> (Option<NodeId>, Option<NodeId>) {
+        let tree = self.tree;
+        let mut chain = Vec::new();
+        let mut above = (None, None);
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            if let Some(&known) = self.memo.get(&id) {
+                above = known;
+                break;
+            }
+            // Home and the top are never a project.
+            if Some(id) == self.home || tree.parent(id).is_none() {
+                break;
+            }
+            chain.push(id);
+            cur = tree.parent(id);
+        }
+        for &id in chain.iter().rev() {
+            let (mut git, mut manifest) = above;
+            for child in tree.children(id) {
+                let Some(name) = tree.name(child).to_str() else {
+                    continue;
+                };
+                if name == ".git" {
+                    git = Some(id);
+                } else if tree.kind(child) == bclean_tree::EntryKind::File
+                    && bclean_staleness::DEFAULT_PROJECT_MARKERS.contains(&name)
+                {
+                    manifest = Some(id);
+                }
+            }
+            above = (git, manifest);
+            self.memo.insert(id, above);
+        }
+        above
     }
 }
 
@@ -368,6 +626,7 @@ struct ScopedRoot {
     tree: std::sync::Arc<Tree>,
     classes: BTreeMap<PathBuf, Classification>,
     scanned_at: Option<i64>,
+    refreshed_at: Option<i64>,
     scanning: bool,
 }
 
@@ -378,7 +637,8 @@ struct Item<'a> {
     root: usize,
 }
 
-/// Reclaimable classified paths, each from the deepest root containing it, without paths
+/// Reclaimable classified paths with something to reclaim (a trimmed `target/` keeps its
+/// classification at zero bytes), each from the deepest root containing it, without paths
 /// nested inside another listed path.
 fn collect_items(scope: &[ScopedRoot]) -> Vec<Item<'_>> {
     let deepest = |path: &Path| {
@@ -391,7 +651,9 @@ fn collect_items(scope: &[ScopedRoot]) -> Vec<Item<'_>> {
         .flat_map(|(index, root)| {
             root.classes
                 .iter()
-                .filter(move |(path, class)| class.is_reclaimable() && deepest(path) == Some(index))
+                .filter(move |(path, class)| {
+                    class.is_reclaimable() && class.size > 0 && deepest(path) == Some(index)
+                })
                 .map(move |(path, class)| Item {
                     path,
                     class,
@@ -409,54 +671,39 @@ fn collect_items(scope: &[ScopedRoot]) -> Vec<Item<'_>> {
     top
 }
 
-/// Paths safe to clean ([`SelectSpec::safe`], as [`crate::Engine::plan_auto`] picks them):
-/// stale items of automatic rules, never build output of a project in use.
-fn safe_paths(items: &[Item<'_>], active: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
-    let candidates: Vec<Candidate> = items
-        .iter()
-        .filter(|i| !active.contains(i.path))
-        .map(|i| Candidate::new(i.path, None, i.class.clone()))
-        .collect();
-    bclean_policy::select(
-        &SelectSpec::safe(),
-        &BudgetSpec::default(),
-        &candidates,
-        None,
-        None,
-    )
-    .into_iter()
-    .map(|c| c.path.clone())
-    .collect()
-}
-
+#[allow(clippy::too_many_lines)] // one pass filling every section
 fn summarize_items(
     summary: &mut DashboardSummary,
     items: &[Item<'_>],
-    safe: &BTreeSet<PathBuf>,
-    active: &BTreeSet<PathBuf>,
+    verdicts: &[Verdict],
+    window: Option<u64>,
+    now: i64,
     scope: &[ScopedRoot],
 ) {
     let mut kinds: BTreeMap<Option<EphemeralKind>, KindBucket> = BTreeMap::new();
     let mut categories: BTreeMap<Option<String>, CategoryBucket> = BTreeMap::new();
     let mut projects: BTreeMap<PathBuf, ProjectSummary> = BTreeMap::new();
     let mut project_entries: BTreeMap<PathBuf, Vec<(u64, String)>> = BTreeMap::new();
-    let mut marker_cache: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    let mut marker_cache: Vec<BTreeMap<NodeId, bool>> = vec![BTreeMap::new(); scope.len()];
+    let mut finders: Vec<PathFinder<'_>> = scope.iter().map(|r| PathFinder::new(&r.tree)).collect();
+    let statuses: Vec<ItemStatus> = verdicts.iter().map(|v| v.status(window, now)).collect();
     let reclaim = &mut summary.reclaimable;
-    for item in items {
+    for ((item, verdict), &status) in items.iter().zip(verdicts).zip(&statuses) {
         let class = item.class;
         let size = class.size;
-        let is_safe = safe.contains(item.path);
-        let safe_bytes = if is_safe { size } else { 0 };
+        let safe_bytes = if status == ItemStatus::Safe { size } else { 0 };
         reclaim.total += size;
         reclaim.items += 1;
-        if is_safe {
-            reclaim.safe += size;
-            reclaim.safe_items += 1;
+        match status {
+            ItemStatus::Safe => {
+                reclaim.safe += size;
+                reclaim.safe_items += 1;
+            }
+            ItemStatus::InUse => reclaim.in_use += size,
+            ItemStatus::Recent => reclaim.recent += size,
+            ItemStatus::Review => {}
         }
-        if active.contains(item.path) {
-            reclaim.active += size;
-        }
-        match (class.ephemeral.is_some(), class.staleness.stale) {
+        match (class.ephemeral.is_some(), verdict.stale(window, now)) {
             (true, true) => reclaim.ephemeral_stale += size,
             (true, false) => reclaim.ephemeral_fresh += size,
             (false, _) => reclaim.durable_stale += size,
@@ -484,19 +731,27 @@ fn summarize_items(
         bucket.safe += safe_bytes;
 
         let root = &scope[item.root];
-        if let Some(project) = project_of(&root.tree, &root.path, item.path, &mut marker_cache) {
+        if let Some(project) = project_of(
+            &mut finders[item.root],
+            &root.tree,
+            &root.path,
+            item.path,
+            &mut marker_cache[item.root],
+        ) {
             let entry = projects
                 .entry(project.clone())
                 .or_insert_with(|| ProjectSummary {
                     path: project.clone(),
                     bytes: 0,
                     items: 0,
+                    safe: 0,
                     entries: Vec::new(),
                     paths: Vec::new(),
                     last_activity: None,
                 });
             entry.bytes += size;
             entry.items += 1;
+            entry.safe += safe_bytes;
             entry.paths.push(item.path.to_path_buf());
             entry.last_activity = entry.last_activity.max(class.staleness.last_activity);
             project_entries.entry(project).or_default().push((
@@ -507,6 +762,22 @@ fn summarize_items(
             ));
         }
     }
+    reclaim.active = reclaim.in_use + reclaim.recent;
+    reclaim.windows = SAFE_AFTER_STEPS
+        .iter()
+        .map(|&step| {
+            let (bytes, items) = items
+                .iter()
+                .zip(verdicts)
+                .filter(|(_, v)| v.status(step, now) == ItemStatus::Safe)
+                .fold((0, 0), |(bytes, n), (i, _)| (bytes + i.class.size, n + 1));
+            WindowTotal {
+                safe_after_secs: step,
+                bytes,
+                items,
+            }
+        })
+        .collect();
 
     summary.by_kind = kinds.into_values().collect();
     summary.by_kind.sort_by_key(|b| std::cmp::Reverse(b.bytes));
@@ -514,40 +785,60 @@ fn summarize_items(
     summary
         .by_category
         .sort_by_key(|b| std::cmp::Reverse(b.bytes));
-    summary.top_items = top_items(items, safe, active);
-    let mut safe_items: Vec<&Item<'_>> = items.iter().filter(|i| safe.contains(i.path)).collect();
+    summary.top_items = top_items(items, verdicts, &statuses, now);
+    let mut safe_items: Vec<&Item<'_>> = items
+        .iter()
+        .zip(&statuses)
+        .filter(|(_, s)| **s == ItemStatus::Safe)
+        .map(|(i, _)| i)
+        .collect();
     safe_items.sort_by_key(|i| std::cmp::Reverse(i.class.size));
     summary.reclaimable.safe_paths = safe_items.iter().map(|i| i.path.to_path_buf()).collect();
     summary.projects = top_projects(projects, project_entries);
 }
 
-/// The best candidates by score, build output of projects in use last.
+/// The largest items, whatever their status: the biggest space is what matters on a full
+/// disk, and what keeps it from being safe is shown with it.
 fn top_items(
     items: &[Item<'_>],
-    safe: &BTreeSet<PathBuf>,
-    active: &BTreeSet<PathBuf>,
+    verdicts: &[Verdict],
+    statuses: &[ItemStatus],
+    now: i64,
 ) -> Vec<DashboardItem> {
-    let mut top: Vec<&Item<'_>> = items.iter().collect();
-    top.sort_by(|a, b| {
-        active
-            .contains(a.path)
-            .cmp(&active.contains(b.path))
-            .then(b.class.score.total_cmp(&a.class.score))
-    });
-    top.into_iter()
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(items[i].class.size));
+    order
+        .into_iter()
         .take(TOP_ITEMS)
-        .map(|item| DashboardItem {
-            path: item.path.to_path_buf(),
-            size: item.class.size,
-            category: item.class.category.clone(),
-            kind: item.class.ephemeral.as_ref().map(|e| e.kind),
-            idle_secs: item.class.staleness.idle_secs,
-            stale: item.class.staleness.stale,
-            score: item.class.score,
-            safe: safe.contains(item.path),
-            active: active.contains(item.path),
-        })
+        .map(|i| dashboard_item(&items[i], &verdicts[i], statuses[i], now))
         .collect()
+}
+
+/// One item as the dashboard lists it.
+fn dashboard_item(
+    item: &Item<'_>,
+    verdict: &Verdict,
+    status: ItemStatus,
+    now: i64,
+) -> DashboardItem {
+    let class = item.class;
+    DashboardItem {
+        path: item.path.to_path_buf(),
+        size: class.size,
+        category: class.category.clone(),
+        kind: class.ephemeral.as_ref().map(|e| e.kind),
+        // Idle as judged: the project's, for build output.
+        idle_secs: verdict
+            .last_activity
+            .map(|last| u64::try_from(now.saturating_sub(last)).unwrap_or(0))
+            .or(class.staleness.idle_secs),
+        stale: status != ItemStatus::Recent && status != ItemStatus::InUse,
+        score: class.score,
+        safe: status == ItemStatus::Safe,
+        active: matches!(status, ItemStatus::InUse | ItemStatus::Recent),
+        status,
+        note: verdict.note(status, class),
+    }
 }
 
 /// The largest projects, each with the names of its largest entries.
@@ -579,38 +870,39 @@ fn top_projects(
 /// The nearest directory above `path` (inside `root`, excluding `root` itself) that holds a
 /// project marker, looked up in the in-memory tree.
 fn project_of(
+    finder: &mut PathFinder<'_>,
     tree: &Tree,
     root: &Path,
     path: &Path,
-    cache: &mut BTreeMap<PathBuf, bool>,
+    cache: &mut BTreeMap<NodeId, bool>,
 ) -> Option<PathBuf> {
     let mut dir = path.parent()?;
-    let managed = |dir: &Path| {
-        dir.strip_prefix(root).is_ok_and(|rel| {
-            rel.components().any(|c| {
-                c.as_os_str()
-                    .to_str()
-                    .is_some_and(|name| NOT_PROJECT_PARENTS.contains(&name))
-            })
+    let managed = dir.strip_prefix(root).is_ok_and(|rel| {
+        rel.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|name| NOT_PROJECT_PARENTS.contains(&name))
         })
-    };
-    if managed(dir) {
+    });
+    if managed {
         return None;
     }
+    // Up through the tree's parent links, alongside the path: resolving every ancestor by
+    // path from the root cost a third of the dashboard.
+    let mut node = finder.find(dir)?;
     while dir.starts_with(root) && dir != root {
-        let is_project = *cache.entry(dir.to_path_buf()).or_insert_with(|| {
-            tree.find(dir).is_some_and(|id| {
-                tree.children(id).any(|child| {
-                    tree.name(child)
-                        .to_str()
-                        .is_some_and(|n| PROJECT_MARKERS.contains(&n))
-                })
+        let is_project = *cache.entry(node).or_insert_with(|| {
+            tree.children(node).any(|child| {
+                tree.name(child)
+                    .to_str()
+                    .is_some_and(|n| PROJECT_MARKERS.contains(&n))
             })
         });
         if is_project {
             return Some(dir.to_path_buf());
         }
         dir = dir.parent()?;
+        node = tree.parent(node)?;
     }
     None
 }
@@ -619,7 +911,7 @@ fn volume_summary(
     stats: VolumeStats,
     scope: &[ScopedRoot],
     items: &[Item<'_>],
-    active: &BTreeSet<PathBuf>,
+    statuses: &[ItemStatus],
     trend: VolumeTrend,
 ) -> VolumeSummary {
     let device = device_of(Path::new(&stats.mount_point));
@@ -642,12 +934,21 @@ fn volume_summary(
         })
         .map(|&i| scope[i].tree.size(NodeId::ROOT, SizeMode::Allocated))
         .sum();
-    let on_this = || items.iter().filter(|item| counted.contains(&item.root));
-    let reclaimable = on_this().map(|item| item.class.size).sum();
-    let active = on_this()
-        .filter(|item| active.contains(item.path))
-        .map(|item| item.class.size)
-        .sum();
+    let on_this = || {
+        items
+            .iter()
+            .zip(statuses)
+            .filter(|(item, _)| counted.contains(&item.root))
+    };
+    let reclaimable = on_this().map(|(item, _)| item.class.size).sum();
+    let bytes = |wanted: &[ItemStatus]| -> u64 {
+        on_this()
+            .filter(|(_, status)| wanted.contains(status))
+            .map(|(item, _)| item.class.size)
+            .sum()
+    };
+    let active = bytes(&[ItemStatus::InUse, ItemStatus::Recent]);
+    let safe = bytes(&[ItemStatus::Safe]);
     let growth_per_day = trend.bytes_per_sec.map(|rate| {
         #[allow(clippy::cast_possible_truncation)] // bytes/day fits comfortably in i64
         let per_day = (rate * 86_400.0).round() as i64;
@@ -672,6 +973,7 @@ fn volume_summary(
         indexed,
         reclaimable,
         active,
+        safe,
         trend: trend.trend,
         trend_span_secs: trend.span_secs,
         growth_per_day,
@@ -819,13 +1121,21 @@ mod tests {
         file(&mut tree, NodeId::ROOT, "flake.nix");
 
         let mut cache_map = BTreeMap::new();
+        let mut finder = PathFinder::new(&tree);
         let root = Path::new("/h");
         assert_eq!(
-            project_of(&tree, root, Path::new("/h/GitHub/p/target"), &mut cache_map),
+            project_of(
+                &mut finder,
+                &tree,
+                root,
+                Path::new("/h/GitHub/p/target"),
+                &mut cache_map
+            ),
             Some(PathBuf::from("/h/GitHub/p"))
         );
         assert_eq!(
             project_of(
+                &mut finder,
                 &tree,
                 root,
                 Path::new("/h/GitHub/p/target/debug"),
@@ -836,6 +1146,7 @@ mod tests {
         // Inside a cache: not a project, even with a manifest.
         assert_eq!(
             project_of(
+                &mut finder,
                 &tree,
                 root,
                 Path::new("/h/.cache/pkg/node_modules"),
@@ -845,9 +1156,78 @@ mod tests {
         );
         // The root itself (a dotfiles repo, say) never counts.
         assert_eq!(
-            project_of(&tree, root, Path::new("/h/GitHub"), &mut cache_map),
+            project_of(
+                &mut finder,
+                &tree,
+                root,
+                Path::new("/h/GitHub"),
+                &mut cache_map
+            ),
             None
         );
+    }
+
+    #[test]
+    fn growth_lists_the_directory_that_explains_it() {
+        let item = |path: &str, delta: u64| GrowthItem {
+            path: PathBuf::from(path),
+            from: 0,
+            to: delta,
+        };
+        let kept = collapse_growth(vec![
+            item("/h/GitHub", 31),
+            item("/h/GitHub/wt", 41),
+            item("/h/GitHub/wt/agent", 50),
+            item("/h/GitHub/big/target", 65),
+            item("/h/data", 100),
+            item("/h/data/a", 30),
+        ]);
+        let paths: Vec<&str> = kept.iter().map(|g| g.path.to_str().unwrap()).collect();
+        // Ancestors that grew less than a listed child are explained by it; a child with
+        // under half its parent's growth is listed beside it.
+        assert_eq!(
+            paths,
+            [
+                "/h/data",
+                "/h/GitHub/big/target",
+                "/h/GitHub/wt/agent",
+                "/h/data/a"
+            ]
+        );
+        // A child with most of its parent's growth takes its place.
+        let kept = collapse_growth(vec![item("/h/x", 100), item("/h/x/y", 60)]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, Path::new("/h/x/y"));
+    }
+
+    #[test]
+    fn verdicts_judge_each_window() {
+        let now = 1_000_000;
+        let verdict = Verdict {
+            eligible: true,
+            in_use: None,
+            forced: None,
+            rule_stale: false,
+            last_activity: Some(now - 7_200),
+        };
+        assert_eq!(verdict.status(None, now), ItemStatus::Recent);
+        assert_eq!(verdict.status(Some(3_600), now), ItemStatus::Safe);
+        assert_eq!(verdict.status(Some(86_400), now), ItemStatus::Recent);
+        let manual = Verdict {
+            eligible: false,
+            ..verdict.clone()
+        };
+        assert_eq!(manual.status(Some(3_600), now), ItemStatus::Review);
+        let busy = Verdict {
+            in_use: Some("cargo is working in it".into()),
+            ..verdict.clone()
+        };
+        assert_eq!(busy.status(Some(0), now), ItemStatus::InUse);
+        let merged = Verdict {
+            forced: Some("branch merged".into()),
+            ..verdict
+        };
+        assert_eq!(merged.status(Some(30 * 86_400), now), ItemStatus::Safe);
     }
 
     #[test]

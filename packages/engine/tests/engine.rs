@@ -270,7 +270,25 @@ async fn automatic_cleaning_skips_build_output_of_active_projects() {
         .await
         .unwrap();
     assert!(summary.reclaimable.active >= class.size);
+    assert!(
+        summary.reclaimable.recent >= class.size,
+        "used recently, not in use"
+    );
     assert!(!summary.reclaimable.safe_paths.contains(&target));
+    let item = summary
+        .top_items
+        .iter()
+        .find(|i| i.path == target)
+        .expect("listed");
+    assert_eq!(item.status, bclean_model::ItemStatus::Recent);
+    // Every window's safe total comes with it: "any time" takes the target.
+    let any_time = summary
+        .reclaimable
+        .windows
+        .iter()
+        .find(|w| w.safe_after_secs == Some(0))
+        .expect("every window is listed");
+    assert!(any_time.bytes >= class.size);
 
     // Asked for anything idle at all (and nothing works in the project), it is safe.
     let summary = engine
@@ -283,6 +301,41 @@ async fn automatic_cleaning_skips_build_output_of_active_projects() {
         .unwrap();
     assert_eq!(summary.safe_after_secs, Some(0));
     assert!(summary.reclaimable.safe_paths.contains(&target));
+    // What "clean safe" asks for is exactly what the dashboard counts.
+    let window = Some(std::time::Duration::ZERO);
+    assert_eq!(
+        engine
+            .safe_paths(std::slice::from_ref(&root), false, window)
+            .await,
+        summary.reclaimable.safe_paths
+    );
+    assert!(
+        engine
+            .safe_paths(std::slice::from_ref(&root), false, None)
+            .await
+            .is_empty()
+    );
+    // Statuses judge every item the same way, under any directory.
+    let statuses = engine
+        .statuses(std::slice::from_ref(&root), false, window, Some(&root))
+        .await;
+    let listed = statuses.iter().find(|i| i.path == target).expect("listed");
+    assert_eq!(listed.status, bclean_model::ItemStatus::Safe);
+    assert!(statuses.windows(2).all(|w| w[0].size >= w[1].size));
+    let elsewhere = root.join("no-such-dir");
+    assert!(
+        engine
+            .statuses(std::slice::from_ref(&root), false, window, Some(&elsewhere))
+            .await
+            .is_empty()
+    );
+    // History answers one series per directory asked about, in order.
+    let history = engine
+        .size_history(std::slice::from_ref(&root), 0)
+        .await
+        .unwrap();
+    assert_eq!(history.series.len(), 1);
+    assert_eq!(history.series[0].path, root);
 }
 
 /// Inside a `[trim]` path, cleaning a Cargo `target/` keeps its release binaries; elsewhere
@@ -877,7 +930,15 @@ async fn dashboard_summarizes_reclaimable_data() {
         reclaim.total
     );
     assert_eq!(summary.top_items.len(), 2);
-    assert!(summary.top_items[0].score >= summary.top_items[1].score);
+    assert!(
+        summary.top_items[0].size >= summary.top_items[1].size,
+        "largest first"
+    );
+    assert_eq!(
+        summary.projects.iter().map(|p| p.safe).sum::<u64>(),
+        reclaim.safe,
+        "each project's safe part adds up"
+    );
 
     // Each item is attributed to the directory holding its project marker.
     let projects: Vec<_> = summary.projects.iter().map(|p| p.path.clone()).collect();

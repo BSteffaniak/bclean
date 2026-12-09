@@ -359,6 +359,8 @@ struct RootState {
     full_scans: u64,
     /// Incremental refreshes applied since the engine started.
     refreshes: u64,
+    /// When the last refresh or reconcile was applied (Unix seconds).
+    refreshed_at: Option<i64>,
     /// Reconciles of lost change history completed since the engine started.
     reconciles: u64,
     /// Watcher-requested subtree rescans waiting for the rescan budget.
@@ -409,6 +411,8 @@ struct Inner {
     volume_trends: Mutex<BTreeMap<String, dashboard::VolumeTrend>>,
     /// The user's processes and whether each is doing something (see [`Engine::in_use`]).
     working: Mutex<Working>,
+    /// Project roots found by [`Engine::project_root`], with when they were found.
+    project_roots: Mutex<BTreeMap<PathBuf, (Instant, Option<PathBuf>)>>,
     /// Drives indexed besides `monitor.index_roots` (see [`Engine::refresh_volume_roots`]).
     volume_roots: Mutex<Vec<PathBuf>>,
     /// [`EngineOptions::one_filesystem`].
@@ -488,6 +492,7 @@ impl Engine {
                 watchers: Mutex::new(Vec::new()),
                 volume_trends: Mutex::new(BTreeMap::new()),
                 working: Mutex::new(Working::default()),
+                project_roots: Mutex::new(BTreeMap::new()),
                 volume_roots: Mutex::new(Vec::new()),
                 one_filesystem: options.one_filesystem,
                 stopping: AtomicBool::new(false),
@@ -1012,11 +1017,19 @@ impl Engine {
             Err(e) => return Err(e.into()),
         };
         let tree = Arc::new(snapshot.tree);
+        // Saved with every change applied since its scan: the index is as current as the
+        // snapshot file.
+        let saved_at = std::fs::metadata(self.snapshot_path(&slot.root))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok());
         {
             let mut state = slot.state.write();
             state.tree = Some(Arc::clone(&tree));
             state.generation += 1;
             state.scanned_at = Some(snapshot.meta.scanned_at);
+            state.refreshed_at = saved_at;
             state.cursor.clone_from(&snapshot.meta.cursor);
             state.backend.clone_from(&snapshot.meta.backend);
         }
@@ -1425,7 +1438,11 @@ impl Engine {
         let changed = stale.dirs.len();
         self.apply_dirs(stale.dirs, RefreshMode::Shallow, true)
             .await?;
-        slot.state.write().reconciles += 1;
+        {
+            let mut root_state = slot.state.write();
+            root_state.reconciles += 1;
+            root_state.refreshed_at = Some(unix_now());
+        }
         log::info!(
             "reconciled {}: {} directories checked in {:.2?}, {} re-listed, in {:.2?} overall",
             slot.root.display(),
@@ -1619,6 +1636,7 @@ impl Engine {
         }
         state.deferred_dirs.extend(deferred);
         state.refreshes += 1;
+        state.refreshed_at = Some(unix_now());
         if let Some(classes) = classes {
             state.classes = classes;
             state.generation += 1;
@@ -1858,31 +1876,43 @@ impl Engine {
     /// The process list is refreshed at most every [`IN_USE_TTL`].
     #[must_use]
     pub fn in_use(&self, path: &Path, action: &ActionSpec) -> Option<String> {
+        self.in_use_with(path, action, |path| self.project_root(path))
+    }
+
+    /// [`Engine::in_use`], with `project` finding the project `path` belongs to (asked only
+    /// when some process is working).
+    pub(crate) fn in_use_with(
+        &self,
+        path: &Path,
+        action: &ActionSpec,
+        project: impl FnOnce(&Path) -> Option<PathBuf>,
+    ) -> Option<String> {
         let processes = self.processes();
-        if processes.is_empty() {
+        if processes.list.is_empty() {
             return None;
         }
         if let Some(why) = self.running_inside(path, action) {
             return Some(why);
         }
         let path = firmlinked(path);
-        let home = self.inner.load.expander.home().map(Path::to_path_buf);
-        let project = bclean_staleness::find_project_root(
-            &path,
-            home.as_deref(),
-            bclean_staleness::DEFAULT_PROJECT_MARKERS,
-        )?;
+        // Cheap checks first: the dashboard asks for tens of thousands of items.
+        if processes.working_cwds.is_empty() {
+            return None;
+        }
+        let project = project(&path)?;
+        if !any_under(&processes.working_cwds, &project) {
+            return None;
+        }
         let kept = kept_globs(action);
         processes
+            .list
             .iter()
+            .filter(|p| p.active && !p.shell && p.cwd.starts_with(&project))
             .find(|p| {
-                p.active
-                    && !p.shell
-                    && p.cwd.starts_with(&project)
-                    && !p.exe.as_ref().is_some_and(|exe| {
-                        exe.strip_prefix(&path)
-                            .is_ok_and(|rel| is_kept(kept.as_ref(), rel))
-                    })
+                !p.exe.as_ref().is_some_and(|exe| {
+                    exe.strip_prefix(&path)
+                        .is_ok_and(|rel| is_kept(kept.as_ref(), rel))
+                })
             })
             .map(|p| format!("{} is working in {}", p.name, p.cwd.display()))
     }
@@ -1892,15 +1922,18 @@ impl Engine {
     #[must_use]
     pub fn running_inside(&self, path: &Path, action: &ActionSpec) -> Option<String> {
         let path = firmlinked(path);
-        let kept = kept_globs(action);
         let processes = self.processes();
-        let inside = processes.iter().find_map(|p| {
+        if !any_under(&processes.paths, &path) {
+            return None;
+        }
+        let kept = kept_globs(action);
+        let inside = processes.list.iter().find_map(|p| {
             let rel = p.cwd.strip_prefix(&path).ok()?;
             (!is_kept(kept.as_ref(), rel))
                 .then(|| format!("{} runs inside it ({})", p.name, p.cwd.display()))
         });
         inside.or_else(|| {
-            processes.iter().find_map(|p| {
+            processes.list.iter().find_map(|p| {
                 let exe = p.exe.as_ref()?;
                 let rel = exe.strip_prefix(&path).ok()?;
                 (!is_kept(kept.as_ref(), rel))
@@ -1909,27 +1942,49 @@ impl Engine {
         })
     }
 
-    fn processes(&self) -> Arc<Vec<RunningProcess>> {
+    /// The project `path` belongs to ([`bclean_staleness::find_project_root`]), remembered
+    /// for [`PROJECT_ROOT_TTL`]: finding it probes the filesystem at every level.
+    fn project_root(&self, path: &Path) -> Option<PathBuf> {
+        let now = Instant::now();
+        if let Some((at, root)) = self.inner.project_roots.lock().get(path)
+            && now.duration_since(*at) < PROJECT_ROOT_TTL
+        {
+            return root.clone();
+        }
+        let home = self.inner.load.expander.home().map(Path::to_path_buf);
+        let root = bclean_staleness::find_project_root(
+            path,
+            home.as_deref(),
+            bclean_staleness::DEFAULT_PROJECT_MARKERS,
+        );
+        let mut cache = self.inner.project_roots.lock();
+        if cache.len() >= PROJECT_ROOT_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (now, root.clone()));
+        root
+    }
+
+    fn processes(&self) -> Arc<Processes> {
         let mut working = self.inner.working.lock();
         if let Some(at) = working.at
             && at.elapsed() < IN_USE_TTL
         {
             return Arc::clone(&working.processes);
         }
-        let processes: Arc<Vec<RunningProcess>> = Arc::new(
-            working
-                .sampler
-                .sample()
-                .into_iter()
-                .map(|(p, active)| RunningProcess {
-                    shell: p.is_shell(),
-                    name: p.name,
-                    cwd: firmlinked(&p.cwd),
-                    exe: p.exe.as_deref().map(firmlinked),
-                    active,
-                })
-                .collect(),
-        );
+        let list: Vec<RunningProcess> = working
+            .sampler
+            .sample()
+            .into_iter()
+            .map(|(p, active)| RunningProcess {
+                shell: p.is_shell(),
+                name: p.name,
+                cwd: firmlinked(&p.cwd),
+                exe: p.exe.as_deref().map(firmlinked),
+                active,
+            })
+            .collect();
+        let processes = Arc::new(Processes::new(list));
         working.at = Some(Instant::now());
         working.processes = Arc::clone(&processes);
         processes
@@ -2456,7 +2511,45 @@ impl Engine {
 struct Working {
     sampler: bclean_actions::busy::ActivitySampler,
     at: Option<Instant>,
-    processes: Arc<Vec<RunningProcess>>,
+    processes: Arc<Processes>,
+}
+
+/// A process listing, with its paths indexed: [`Engine::in_use`] is asked about tens of
+/// thousands of items at once, and comparing each with every process took a second.
+#[derive(Debug, Default)]
+struct Processes {
+    list: Vec<RunningProcess>,
+    /// Every process's working directory and executable.
+    paths: BTreeSet<PathBuf>,
+    /// Working directories of processes doing something (not shells).
+    working_cwds: BTreeSet<PathBuf>,
+}
+
+impl Processes {
+    fn new(list: Vec<RunningProcess>) -> Self {
+        let paths = list
+            .iter()
+            .flat_map(|p| std::iter::once(p.cwd.clone()).chain(p.exe.clone()))
+            .collect();
+        let working_cwds = list
+            .iter()
+            .filter(|p| p.active && !p.shell)
+            .map(|p| p.cwd.clone())
+            .collect();
+        Self {
+            list,
+            paths,
+            working_cwds,
+        }
+    }
+}
+
+/// Whether `set` holds `dir` or a path inside it. Paths order by component, so everything
+/// inside `dir` sorts right after it.
+fn any_under(set: &BTreeSet<PathBuf>, dir: &Path) -> bool {
+    set.range::<Path, _>((std::ops::Bound::Included(dir), std::ops::Bound::Unbounded))
+        .next()
+        .is_some_and(|p| p.starts_with(dir))
 }
 
 /// One process of [`Working`].
@@ -2493,6 +2586,12 @@ fn is_kept(kept: Option<&globset::GlobSet>, rel: &Path) -> bool {
             .any(|dir| !dir.as_os_str().is_empty() && kept.is_match(dir))
     })
 }
+
+/// How long [`Engine::project_root`] reuses an answer.
+const PROJECT_ROOT_TTL: Duration = Duration::from_secs(300);
+
+/// Remembered project roots beyond this are dropped all at once.
+const PROJECT_ROOT_CACHE_MAX: usize = 200_000;
 
 /// How long [`Engine::in_use`] reuses a process listing.
 const IN_USE_TTL: Duration = Duration::from_secs(30);

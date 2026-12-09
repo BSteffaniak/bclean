@@ -117,6 +117,37 @@ pub async fn handle(
                 engine.dashboard(&roots, one_filesystem, window).await?,
             ))
         }
+        Request::Statuses {
+            roots,
+            one_filesystem,
+            safe_after_secs,
+            under,
+        } => Response::Items {
+            items: engine
+                .statuses(
+                    &roots,
+                    one_filesystem,
+                    safe_after_secs.map(Duration::from_secs),
+                    under.as_deref(),
+                )
+                .await,
+        },
+        Request::SizeHistory { paths, since } => {
+            Response::SizeHistory(Box::new(engine.size_history(&paths, since).await?))
+        }
+        Request::SafePaths {
+            roots,
+            one_filesystem,
+            safe_after_secs,
+        } => Response::Paths {
+            paths: engine
+                .safe_paths(
+                    &roots,
+                    one_filesystem,
+                    safe_after_secs.map(Duration::from_secs),
+                )
+                .await,
+        },
         Request::Volumes => Response::Volumes {
             volumes: engine.volumes().await?,
         },

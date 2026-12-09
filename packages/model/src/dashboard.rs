@@ -9,6 +9,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::{EphemeralKind, VolumeStats};
 
+/// The idle windows the dashboard offers for "safe to clean", from the rules' own thresholds
+/// (`None`) down to "any time" (`Some(0)`: anything not in use).
+pub const SAFE_AFTER_STEPS: &[Option<u64>] = &[
+    None,
+    Some(7 * 86_400),
+    Some(86_400),
+    Some(12 * 3_600),
+    Some(6 * 3_600),
+    Some(3 * 3_600),
+    Some(3_600),
+    Some(15 * 60),
+    Some(0),
+];
+
 /// Everything the dashboard shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DashboardSummary {
@@ -49,9 +63,12 @@ pub struct VolumeSummary {
     pub indexed: u64,
     /// Reclaimable bytes on this volume.
     pub reclaimable: u64,
-    /// Part of `reclaimable` that is build output of projects still in use.
+    /// Part of `reclaimable` in use or used recently (see [`ReclaimSummary::active`]).
     #[serde(default)]
     pub active: u64,
+    /// Part of `reclaimable` safe to clean now.
+    #[serde(default)]
+    pub safe: u64,
     /// Used bytes over time, oldest first, evenly spaced over `trend_span_secs`.
     pub trend: Vec<u64>,
     /// Time covered by `trend`.
@@ -108,6 +125,19 @@ impl VolumeSummary {
         self.active.min(self.reclaimable_on_volume())
     }
 
+    /// Safe to clean now, at most what is reclaimable and not in use.
+    #[must_use]
+    pub fn safe_on_volume(&self) -> u64 {
+        self.safe.min(self.idle_reclaimable())
+    }
+
+    /// Reclaimable, not in use, but not safe either: needs a decision.
+    #[must_use]
+    pub fn review_on_volume(&self) -> u64 {
+        self.idle_reclaimable()
+            .saturating_sub(self.safe_on_volume())
+    }
+
     /// Bytes this volume uses outside every indexed root (system files, apps, other users,
     /// unindexed directories).
     #[must_use]
@@ -132,6 +162,10 @@ pub struct RootSummary {
     pub size: u64,
     /// Last completed scan (Unix seconds).
     pub scanned_at: Option<i64>,
+    /// Last change applied from the watcher or a reconcile (Unix seconds), if any since the
+    /// scan: how current the index is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed_at: Option<i64>,
     /// A scan is running.
     pub scanning: bool,
 }
@@ -155,10 +189,31 @@ pub struct ReclaimSummary {
     pub ephemeral_fresh: u64,
     /// Durable but unused.
     pub durable_stale: u64,
-    /// Build output of projects still in use (recently worked on, or with a process working
-    /// in them): regenerable, but never selected automatically.
+    /// Regenerable data not selected because it is in use or used recently (`in_use` plus
+    /// `recent`); kept for older clients.
     #[serde(default)]
     pub active: u64,
+    /// Bytes a process is using right now (running inside it, or working in its project).
+    #[serde(default)]
+    pub in_use: u64,
+    /// Bytes used (or whose project was worked on) within the idle window.
+    #[serde(default)]
+    pub recent: u64,
+    /// What would be safe at each of [`SAFE_AFTER_STEPS`], in that order: lets a client show
+    /// the effect of another window without asking for it.
+    #[serde(default)]
+    pub windows: Vec<WindowTotal>,
+}
+
+/// Bytes safe to clean at one idle window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowTotal {
+    /// The window (see [`DashboardSummary::safe_after_secs`]).
+    pub safe_after_secs: Option<u64>,
+    /// Bytes safe to clean.
+    pub bytes: u64,
+    /// Items safe to clean.
+    pub items: u64,
 }
 
 impl ReclaimSummary {
@@ -198,7 +253,7 @@ pub struct CategoryBucket {
 }
 
 /// One cleanup candidate.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DashboardItem {
     /// Absolute path.
     pub path: PathBuf,
@@ -216,9 +271,44 @@ pub struct DashboardItem {
     pub score: f64,
     /// An automatic clean would select it.
     pub safe: bool,
-    /// Build output of a project still in use (see [`ReclaimSummary::active`]).
+    /// In use or used recently (see [`ReclaimSummary::active`]); kept for older clients.
     #[serde(default)]
     pub active: bool,
+    /// Why it is (or is not) safe to clean.
+    #[serde(default)]
+    pub status: ItemStatus,
+    /// Detail for `status`: what uses it, what made it stale, or why it needs a decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Where a reclaimable item stands for an automatic clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ItemStatus {
+    /// Selected by "clean safe".
+    Safe,
+    /// A process is using it right now.
+    InUse,
+    /// Used (or its project worked on) within the idle window.
+    Recent,
+    /// Needs a decision: a rule that never cleans automatically, durable data, a report-only
+    /// rule, or too small to bother.
+    #[default]
+    Review,
+}
+
+impl ItemStatus {
+    /// Short label (`safe`, `in use`, `recent`, `review`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::InUse => "in use",
+            Self::Recent => "recent",
+            Self::Review => "review",
+        }
+    }
 }
 
 /// A project (directory with a project marker such as `.git` or `Cargo.toml`) and the
@@ -231,6 +321,9 @@ pub struct ProjectSummary {
     pub bytes: u64,
     /// Reclaimable items inside it.
     pub items: u64,
+    /// Part of `bytes` safe to clean.
+    #[serde(default)]
+    pub safe: u64,
     /// Names of its largest reclaimable entries (`target`, `node_modules`, ...), largest first.
     pub entries: Vec<String>,
     /// Its reclaimable paths (what marking the project selects; never the project itself).
@@ -312,5 +405,65 @@ pub const fn kind_label(kind: Option<EphemeralKind>) -> &'static str {
         Some(EphemeralKind::Trash) => "trash",
         Some(EphemeralKind::Other) => "other",
         None => "unused (durable)",
+    }
+}
+
+/// Size history of some directories, with the cleans recorded in the same period (an answer
+/// for a timeline).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeHistory {
+    /// Start of the period (Unix seconds).
+    pub since: i64,
+    /// One series per requested directory, in request order; empty for a directory never
+    /// recorded.
+    pub series: Vec<PathSeries>,
+    /// Cleans in the period, oldest first.
+    #[serde(default)]
+    pub cleans: Vec<CleanEvent>,
+}
+
+/// Allocated size of one directory over time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSeries {
+    /// Absolute path.
+    pub path: PathBuf,
+    /// `(at, allocated bytes)`, oldest first.
+    pub points: Vec<(i64, u64)>,
+}
+
+impl PathSeries {
+    /// The size at `at`: the last point at or before it (`None` before the first point).
+    #[must_use]
+    pub fn at(&self, at: i64) -> Option<u64> {
+        let index = self.points.partition_point(|(t, _)| *t <= at);
+        index.checked_sub(1).map(|i| self.points[i].1)
+    }
+}
+
+/// One clean recorded in the journal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanEvent {
+    /// When (Unix seconds).
+    pub at: i64,
+    /// Absolute path cleaned.
+    pub path: PathBuf,
+    /// Bytes freed (measured, or the estimate).
+    pub freed: u64,
+}
+
+#[cfg(test)]
+mod series_tests {
+    use super::*;
+
+    #[test]
+    fn series_reads_the_last_point_at_or_before() {
+        let series = PathSeries {
+            path: PathBuf::from("/a"),
+            points: vec![(10, 1), (20, 2), (30, 3)],
+        };
+        assert_eq!(series.at(5), None);
+        assert_eq!(series.at(10), Some(1));
+        assert_eq!(series.at(25), Some(2));
+        assert_eq!(series.at(99), Some(3));
     }
 }

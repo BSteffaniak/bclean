@@ -21,7 +21,7 @@ pub use engine::{
 pub use history::{
     GrowthHistory, MemoryHistory, NoHistory, SizeSample, VolumeHistory, VolumeSample, linear_fit,
 };
-pub use planner::{PolicyPlan, firing_event, result_event, select};
+pub use planner::{PolicyPlan, firing_event, result_event, select, selectable};
 
 #[cfg(test)]
 mod tests {
