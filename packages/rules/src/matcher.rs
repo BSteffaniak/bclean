@@ -762,6 +762,19 @@ impl RuleSet {
             }
         }
         if let (Some(expected), Some(full)) = (m.git_ignored, &full) {
+            if matches!(probe.contents, Contents::Tree(..)) {
+                // The siblings are the directory's listing: it tells whether `.git` and
+                // `.gitignore` are there without asking the filesystem for every directory.
+                self.ignore.note_listing(probe.dir, || {
+                    let (mut git, mut ignore) = (false, false);
+                    probe.siblings.any_name(&mut |n| {
+                        git |= n == ".git";
+                        ignore |= n == ".gitignore";
+                        git && ignore
+                    });
+                    (git, ignore)
+                });
+            }
             let ignored = self
                 .ignore
                 .is_ignored(full, probe.kind == EntryKind::Dir, true)

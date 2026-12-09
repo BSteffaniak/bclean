@@ -677,6 +677,32 @@ impl DaemonBackend {
         let shared = Arc::clone(&self.shared);
         let path = shared.lock().path.clone();
         self.with_client(what, move |mut client, sink| async move {
+            // A daemon that just started takes a minute to load and classify a large root.
+            // Its last saved snapshot is on disk already: show that tree right away (reading
+            // it takes a fraction of a second); classifications follow with the loaded one.
+            if let Ok(Response::Snapshot(saved)) = client
+                .request(Request::Scan {
+                    root: path.clone(),
+                    force: false,
+                    wait: false,
+                })
+                .await
+                && saved.path.is_file()
+                && path.starts_with(&saved.root)
+                && let Ok(tree) = load_snapshot(saved.clone(), path.clone()).await
+            {
+                let current = {
+                    let mut shared = shared.lock();
+                    let current = shared.path == path;
+                    if current {
+                        shared.tree_root.get_or_insert(saved.root);
+                    }
+                    current
+                };
+                if current {
+                    sink.send(BackendEvent::Tree(tree));
+                }
+            }
             let snapshot = match client
                 .request(Request::Scan {
                     root: path.clone(),

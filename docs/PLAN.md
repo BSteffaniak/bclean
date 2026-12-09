@@ -190,6 +190,17 @@ alarms, and can auto-clean).
   links. The largest items are listed whatever their status (the biggest space matters on a
   full disk); trimmed items left at zero bytes are not listed. Growth lists the directory that
   explains the growth, not every ancestor rollups recorded.
+- A summary lists the roots it should cover but could not (`loading`: a daemon that just
+  started, or a root whose tree is out). The TUI keeps showing the last summary that covered
+  them, marked as such, instead of a half-empty one, and starts from the last complete
+  summary of the previous session (`tui-dashboard.json`) until a current one arrives. The
+  daemon backend shows the browsed root's saved snapshot from disk at once (a fraction of a
+  second) while the daemon is still loading and classifying it.
+- Refreshes re-classify with the tree back in place, so readers never wait on (or leave out) a
+  root for the seconds classification of a busy subtree takes. Classification answers
+  repository roots and `.gitignore` absence from the tree's listings and memoizes the pattern
+  lists per directory, keyed by path bytes: classifying a 4M-entry home index went from about
+  100 s to about 50 s, nearly all of it spent on the filesystem and path comparisons before.
 - TUI backends refresh the summary on tree, volume, and alert events, at most every 2 seconds,
   and right away when the user asks (a new window cuts the pause short).
   Plain `bclean` opens it (`tui.start_view`), with the browser rooted at the index root holding

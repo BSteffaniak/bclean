@@ -28,7 +28,7 @@ pub enum TuiError {
 }
 
 /// What the UI left behind when it exited.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TuiExit {
     /// Paths still marked at exit (top-level only).
     pub marked: Vec<std::path::PathBuf>,
@@ -40,6 +40,8 @@ pub struct TuiExit {
     pub map: crate::MapState,
     /// Review decisions.
     pub review: crate::ReviewMemory,
+    /// The last complete dashboard summary, to show at the next start.
+    pub dashboard: Option<Box<bclean_model::DashboardSummary>>,
 }
 
 /// Runtime message type.
@@ -189,6 +191,7 @@ async fn run_in_terminal<B: Backend>(
                 view: app.view(),
                 map,
                 review: app.review_memory().clone(),
+                dashboard: app.complete_dashboard().cloned().map(Box::new),
             })
         }
         Err(

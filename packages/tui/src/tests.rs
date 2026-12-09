@@ -797,6 +797,7 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
     DashboardSummary {
         generated_at: 1_700_000_000,
         safe_after_secs: None,
+        loading: Vec::new(),
         volumes: vec![VolumeSummary {
             stats: volume,
             indexed: 600 << 30,
@@ -1566,4 +1567,71 @@ fn timeline_shows_what_grew() {
     // Enter zooms into what grew most.
     press(&mut app, &mut rx, &[key(KeyCode::Enter)]);
     assert_eq!(scope(&app), Path::new("/r/c"));
+}
+
+#[test]
+fn partial_dashboards_keep_the_last_complete_numbers() {
+    let (mut app, mut rx) = dashboard_app();
+    pump(&mut app, &mut rx);
+    let mut complete = app.dashboard.clone().expect("a summary");
+    complete.roots = vec![bclean_model::RootSummary {
+        path: PathBuf::from("/r"),
+        size: 960,
+        scanned_at: None,
+        refreshed_at: None,
+        scanning: false,
+    }];
+    app.apply(BackendEvent::Dashboard(complete.clone()));
+    // A restarted daemon reports the root as loading and leaves its numbers out.
+    let mut partial = complete.clone();
+    partial.loading = vec![complete.roots[0].path.clone()];
+    partial.roots.clear();
+    partial.reclaimable = bclean_model::ReclaimSummary::default();
+    app.apply(BackendEvent::Dashboard(partial));
+    assert_eq!(
+        app.dashboard.as_deref().unwrap().reclaimable.total,
+        complete.reclaimable.total
+    );
+    let text = render_to_text(&mut app, 140, 40).join("\n");
+    assert!(text.contains("the daemon is loading 1 folder"), "{text}");
+    assert!(app.complete_dashboard().is_some());
+    // Once loaded, the current summary replaces it.
+    app.apply(BackendEvent::Dashboard(complete));
+    let text = render_to_text(&mut app, 140, 40).join("\n");
+    assert!(!text.contains("loading"), "{text}");
+}
+
+#[test]
+fn a_cached_summary_shows_until_a_current_one_arrives() {
+    let volume = VolumeStats {
+        mount_point: "/".into(),
+        fs_type: "apfs".into(),
+        total: 1_000 << 30,
+        free: 50 << 30,
+        available: 50 << 30,
+        purgeable: None,
+        at: 1_700_000_000,
+    };
+    let cached = Box::new(sample_summary(volume));
+    let (sink, mut rx) = EventSink::channel();
+    let options = TuiOptions {
+        start_on_dashboard: true,
+        dashboard: Some(cached.clone()),
+        ..TuiOptions::default()
+    };
+    // No canned summary: the backend never answers with one.
+    let mut app = App::new(InMemoryBackend::new(sample_tree()), options, sink);
+    pump(&mut app, &mut rx);
+    let text = render_to_text(&mut app, 140, 40).join("\n");
+    assert!(
+        text.contains("Safe to clean") && text.contains("updating"),
+        "{text}"
+    );
+    assert!(
+        app.complete_dashboard().is_none(),
+        "not re-cached as if current"
+    );
+    app.apply(BackendEvent::Dashboard(cached));
+    let text = render_to_text(&mut app, 140, 40).join("\n");
+    assert!(!text.contains("updating"), "{text}");
 }

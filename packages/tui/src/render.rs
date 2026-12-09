@@ -251,7 +251,7 @@ fn render_header<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, full: Rect)
         1,
     );
     match (app.view, app.tree.clone()) {
-        (View::Overview, _) => write(cx, crumbs_area, &styled("every indexed folder", MUTED)),
+        (View::Overview, _) => write(cx, crumbs_area, &overview_note(app)),
         (View::Files, Some(tree)) if app.lens.is_flat() => write(
             cx,
             crumbs_area,
@@ -288,6 +288,36 @@ fn render_header<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, full: Rect)
         .map(|l| (l.label().to_owned(), Target::Lens(*l), *l == app.lens))
         .collect();
     tabs(app, cx, row(full, 2), &lenses);
+}
+
+/// What the overview covers, and whether its numbers are current: from an earlier session,
+/// or kept while the backend loads folders.
+fn overview_note<B: Backend>(app: &App<B>) -> Line {
+    let loading = app.dash_loading.len();
+    let plural = if loading == 1 { "" } else { "s" };
+    let age = app.dashboard.as_deref().map(|d| {
+        format::age(u64::try_from(crate::analysis::unix_now() - d.generated_at).unwrap_or(0))
+    });
+    let shown_complete = app
+        .dashboard
+        .as_deref()
+        .is_some_and(|d| d.loading.is_empty());
+    let note = match (app.dash_cached, age) {
+        (true, Some(age)) => Some(format!("numbers from {age} ago, updating…")),
+        (false, Some(age)) if loading > 0 && shown_complete => Some(format!(
+            "the daemon is loading {loading} folder{plural}; showing numbers from {age} ago"
+        )),
+        _ if loading > 0 => Some(format!(
+            "the daemon is loading {loading} folder{plural}; numbers are partial"
+        )),
+        _ => None,
+    };
+    let mut spans = vec![Span::styled("every indexed folder", MUTED)];
+    if let Some(note) = note {
+        spans.push(Span::styled(" · ", MUTED));
+        spans.push(Span::styled(note, Style::new().fg(Color::Yellow)));
+    }
+    Line::from_spans(spans)
 }
 
 /// What the second header row says on the right, per view.

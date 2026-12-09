@@ -43,7 +43,7 @@ struct PendingPosition {
 }
 
 /// Start-up options for the UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::struct_excessive_bools)] // independent start-up switches
 pub struct TuiOptions {
     /// Title shown in the header.
@@ -73,6 +73,9 @@ pub struct TuiOptions {
     pub map: MapState,
     /// Review decisions made in earlier sessions.
     pub review: ReviewMemory,
+    /// The last complete dashboard summary of an earlier session, shown (marked as such)
+    /// until a current one arrives; callers remember [`crate::TuiExit::dashboard`].
+    pub dashboard: Option<Box<DashboardSummary>>,
 }
 
 impl Default for TuiOptions {
@@ -91,6 +94,7 @@ impl Default for TuiOptions {
             view: None,
             map: MapState::default(),
             review: ReviewMemory::default(),
+            dashboard: None,
         }
     }
 }
@@ -274,6 +278,11 @@ pub struct App<B: Backend> {
     pub(crate) volumes: Vec<VolumeStats>,
     pub(crate) alerts: Vec<AlertEvent>,
     pub(crate) dashboard: Option<Box<DashboardSummary>>,
+    /// The summary shown is from an earlier session (no current one has arrived yet).
+    pub(crate) dash_cached: bool,
+    /// Roots the backend is still loading; while the summary shown covered them, it is kept
+    /// instead of the partial one.
+    pub(crate) dash_loading: Vec<PathBuf>,
     pub(crate) dash: DashState,
     /// Idle time after which the dashboard counts items as unused (`None`: the rules'
     /// thresholds), chosen with `i`.
@@ -374,6 +383,7 @@ impl<B: Backend> App<B> {
         let initial_path = options.initial_path.clone();
         let safe_after = options.safe_after;
         let map = options.map.clone();
+        let cached_dashboard = options.dashboard.clone();
         let mut memory = options.review.clone();
         memory.expire(crate::analysis::unix_now());
         let view = options.view.unwrap_or(if options.start_on_dashboard {
@@ -405,7 +415,9 @@ impl<B: Backend> App<B> {
             modal: None,
             volumes: Vec::new(),
             alerts: Vec::new(),
-            dashboard: None,
+            dash_cached: cached_dashboard.is_some(),
+            dashboard: cached_dashboard,
+            dash_loading: Vec::new(),
             safe_after,
             safe_plan: false,
             safe_under: None,
@@ -603,10 +615,7 @@ impl<B: Backend> App<B> {
             }
             BackendEvent::Plan(plan) => self.apply_plan(plan),
             BackendEvent::Execution(event) => self.apply_execution(event),
-            BackendEvent::Dashboard(summary) => {
-                self.dash.clamp(&summary);
-                self.dashboard = Some(summary);
-            }
+            BackendEvent::Dashboard(summary) => self.receive_dashboard(summary),
             BackendEvent::Volumes(volumes) => self.volumes = volumes,
             BackendEvent::Alerts(alerts) => self.alerts = alerts,
             BackendEvent::Status(status) => self.status = Some(status),
@@ -636,6 +645,33 @@ impl<B: Backend> App<B> {
         self.clamp_rows();
         self.request_visible_classifications();
         self.sync_view_data();
+    }
+
+    /// Takes a new dashboard summary, unless it is partial (roots still loading) and the
+    /// one shown covers what it misses: then the shown numbers stay, marked as updating, and
+    /// the dashboard no longer empties for the minute a restarted daemon takes to load.
+    pub(crate) fn receive_dashboard(&mut self, summary: Box<DashboardSummary>) {
+        self.dash_loading.clone_from(&summary.loading);
+        let keep = self.dashboard.as_deref().is_some_and(|shown| {
+            summary
+                .loading
+                .iter()
+                .any(|root| shown.roots.iter().any(|r| &r.path == root))
+        });
+        if keep {
+            return;
+        }
+        self.dash_cached = false;
+        self.dash.clamp(&summary);
+        self.dashboard = Some(summary);
+    }
+
+    /// The last complete summary (to show at the next start).
+    #[must_use]
+    pub fn complete_dashboard(&self) -> Option<&DashboardSummary> {
+        self.dashboard
+            .as_deref()
+            .filter(|d| d.loading.is_empty() && !self.dash_cached)
     }
 
     pub(crate) const fn defer_tree_updates(&self) -> bool {

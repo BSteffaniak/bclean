@@ -300,6 +300,11 @@ async fn automatic_cleaning_skips_build_output_of_active_projects() {
         .await
         .unwrap();
     assert_eq!(summary.safe_after_secs, Some(0));
+    assert!(
+        !summary.loading.iter().any(|r| root.starts_with(r)),
+        "the loaded root is covered: {:?}",
+        summary.loading
+    );
     assert!(summary.reclaimable.safe_paths.contains(&target));
     // What "clean safe" asks for is exactly what the dashboard counts.
     let window = Some(std::time::Duration::ZERO);

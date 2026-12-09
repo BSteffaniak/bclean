@@ -153,6 +153,12 @@ impl Engine {
             *out = self.growth(&scope, now - window).await;
         }
         summary.activity = self.activity(now).await;
+        let covered: BTreeSet<&Path> = scope.iter().map(|r| r.path.as_path()).collect();
+        summary.loading = self
+            .wanted_roots(&extra, one_filesystem)
+            .into_iter()
+            .filter(|root| !covered.contains(root.as_path()))
+            .collect();
         Ok(summary)
     }
 
@@ -253,22 +259,29 @@ impl Engine {
 
     /// The loaded roots a dashboard over the index roots plus `extra_roots` covers (see
     /// [`Engine::dashboard`]), and `extra_roots` made absolute.
+    /// The roots a dashboard over the index roots plus `extra` (absolute) should cover,
+    /// loaded or not.
+    fn wanted_roots(&self, extra: &[PathBuf], one_filesystem: bool) -> BTreeSet<PathBuf> {
+        let mut wanted: BTreeSet<PathBuf> = self.index_roots().into_iter().collect();
+        for root in extra {
+            if let Some(loaded) = self.root_for(root) {
+                wanted.insert(loaded);
+            }
+        }
+        wanted.retain(|root| in_scope(one_filesystem, extra, root));
+        wanted
+    }
+
     async fn dashboard_scope(
         &self,
         extra_roots: &[PathBuf],
         one_filesystem: bool,
     ) -> (Vec<ScopedRoot>, Vec<PathBuf>) {
-        let mut wanted: BTreeSet<PathBuf> = self.index_roots().into_iter().collect();
         let extra: Vec<PathBuf> = extra_roots
             .iter()
             .filter_map(|root| std::path::absolute(root).ok())
             .collect();
-        for root in &extra {
-            if let Some(loaded) = self.root_for(root) {
-                wanted.insert(loaded);
-            }
-        }
-        wanted.retain(|root| in_scope(one_filesystem, &extra, root));
+        let wanted = self.wanted_roots(&extra, one_filesystem);
         self.await_trees(&wanted).await;
         (self.scoped_roots(&wanted), extra)
     }

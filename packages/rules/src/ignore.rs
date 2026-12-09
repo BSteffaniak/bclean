@@ -14,6 +14,7 @@
 //! Parsed files and repository roots are cached; the cache is `Sync`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -31,9 +32,15 @@ pub struct GitIgnoreCache {
     case: Case,
     global_path: Option<PathBuf>,
     global: OnceLock<Patterns>,
-    roots: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
-    files: Mutex<BTreeMap<PathBuf, Patterns>>,
+    // Keyed by the path's bytes: comparing `PathBuf`s component by component made these
+    // lookups the bulk of classifying a large tree.
+    roots: Mutex<BTreeMap<OsString, Option<PathBuf>>>,
+    files: Mutex<BTreeMap<OsString, Patterns>>,
+    /// Per directory, the `.gitignore` pattern lists from its repository root down to it.
+    levels: Mutex<BTreeMap<OsString, Levels>>,
 }
+
+type Levels = Arc<[Patterns]>;
 
 fn parse_patterns(text: &str) -> Patterns {
     text.lines()
@@ -90,30 +97,74 @@ impl GitIgnoreCache {
             global: OnceLock::new(),
             roots: Mutex::new(BTreeMap::new()),
             files: Mutex::new(BTreeMap::new()),
+            levels: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// The repository root (worktree directory containing `.git`) enclosing `dir`, if any.
+    ///
+    /// Every directory looked at on the way up is cached too: they all share the answer, and
+    /// a walk over a million directories outside any repository otherwise checked for `.git`
+    /// in each of their ancestors again and again.
     #[must_use]
     pub fn repo_root(&self, dir: &Path) -> Option<PathBuf> {
-        if let Some(hit) = self
-            .roots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(dir)
-        {
-            return hit.clone();
+        let mut visited: Vec<&Path> = Vec::new();
+        let mut found = None;
+        let roots = self.roots.lock().unwrap_or_else(PoisonError::into_inner);
+        for d in dir.ancestors().take(128) {
+            if let Some(hit) = roots.get(d.as_os_str()) {
+                found = Some(hit.clone());
+                break;
+            }
+            visited.push(d);
         }
-        let found = dir
-            .ancestors()
-            .take(128)
-            .find(|d| d.join(".git").symlink_metadata().is_ok())
-            .map(Path::to_path_buf);
-        self.roots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(dir.to_path_buf(), found.clone());
+        drop(roots);
+        let found = found.unwrap_or_else(|| {
+            let mut answer = None;
+            let mut checked = 0;
+            for d in &visited {
+                checked += 1;
+                if d.join(".git").symlink_metadata().is_ok() {
+                    answer = Some(d.to_path_buf());
+                    break;
+                }
+            }
+            visited.truncate(checked);
+            answer
+        });
+        let mut roots = self.roots.lock().unwrap_or_else(PoisonError::into_inner);
+        for d in visited {
+            roots.insert(d.as_os_str().to_owned(), found.clone());
+        }
         found
+    }
+
+    /// Records what a listing of `dir` shows, so no filesystem call is needed to find its
+    /// repository root or its `.gitignore`: whether it holds `.git` and `.gitignore`.
+    /// `listing` is only called the first time `dir` is seen.
+    pub fn note_listing(&self, dir: &Path, listing: impl FnOnce() -> (bool, bool)) {
+        let mut roots = self.roots.lock().unwrap_or_else(PoisonError::into_inner);
+        if roots.contains_key(dir.as_os_str()) {
+            return;
+        }
+        let (has_git, has_gitignore) = listing();
+        let root = if has_git {
+            Some(Some(dir.to_path_buf()))
+        } else {
+            // Known only when the parent was listed (a top-down walk lists it first).
+            dir.parent().and_then(|p| roots.get(p.as_os_str()).cloned())
+        };
+        if let Some(root) = root {
+            roots.insert(dir.as_os_str().to_owned(), root);
+        }
+        drop(roots);
+        if !has_gitignore {
+            self.files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(dir.join(".gitignore").into_os_string())
+                .or_insert_with(|| Arc::from(Vec::new()));
+        }
     }
 
     fn file(&self, path: PathBuf) -> Patterns {
@@ -121,7 +172,7 @@ impl GitIgnoreCache {
             .files
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&path)
+            .get(path.as_os_str())
         {
             return Arc::clone(hit);
         }
@@ -129,8 +180,34 @@ impl GitIgnoreCache {
         self.files
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(path, Arc::clone(&parsed));
+            .insert(path.into_os_string(), Arc::clone(&parsed));
         parsed
+    }
+
+    /// The `.gitignore` pattern lists of `root` and each directory below it down to `dir`
+    /// (one per level), memoized per directory from its parent's.
+    fn levels(&self, root: &Path, dir: &Path) -> Levels {
+        if let Some(hit) = self
+            .levels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(dir.as_os_str())
+        {
+            return Arc::clone(hit);
+        }
+        let mut levels: Vec<Patterns> = match dir.parent() {
+            Some(parent) if dir != root && dir.starts_with(root) => {
+                self.levels(root, parent).to_vec()
+            }
+            _ => Vec::new(),
+        };
+        levels.push(self.file(dir.join(".gitignore")));
+        let levels: Levels = levels.into();
+        self.levels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.as_os_str().to_owned(), Arc::clone(&levels));
+        levels
     }
 
     fn global(&self) -> &[Pattern] {
@@ -165,19 +242,10 @@ impl GitIgnoreCache {
             return Some(false);
         }
         // Pattern lists per directory level: level j = root/names[..j]/.gitignore.
-        let mut levels: Vec<Patterns> = Vec::with_capacity(names.len());
-        let mut dir = root.clone();
-        levels.push(self.file(dir.join(".gitignore")));
+        let levels = self.levels(&root, path.parent()?);
         let info = self.file(root.join(".git").join("info").join("exclude"));
         let start = if check_ancestors { 1 } else { names.len() };
-        for i in 1..=names.len() {
-            if i > 1 {
-                dir.push(&names[i - 2]);
-                levels.push(self.file(dir.join(".gitignore")));
-            }
-            if i < start {
-                continue;
-            }
+        for i in start..=names.len() {
             let entry_is_dir = i < names.len() || is_dir;
             if self.decide_at(&names[..i], &levels, &info, entry_is_dir) {
                 return Some(true);
@@ -217,6 +285,39 @@ impl GitIgnoreCache {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Listings seen during a walk answer repository roots and `.gitignore` absence without
+    /// the filesystem (these paths do not exist).
+    #[test]
+    fn listings_answer_without_the_filesystem() {
+        let cache = GitIgnoreCache::new(&Expander::new(None, BTreeMap::new()));
+        let repo = Path::new("/no/such/repo");
+        cache.note_listing(repo, || (true, false));
+        cache.note_listing(&repo.join("a"), || (false, false));
+        cache.note_listing(&repo.join("a/b"), || (false, false));
+        assert_eq!(cache.repo_root(&repo.join("a/b")).as_deref(), Some(repo));
+        assert_eq!(
+            cache.is_ignored(&repo.join("a/b/c"), true, true),
+            Some(false)
+        );
+        // A second listing of a known directory is not asked for.
+        cache.note_listing(&repo.join("a"), || unreachable!("listed once"));
+    }
+
+    #[test]
+    fn root_lookups_cache_every_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("x/y/z")).unwrap();
+        let cache = GitIgnoreCache::new(&Expander::new(None, BTreeMap::new()));
+        assert_eq!(cache.repo_root(&root.join("x/y/z")), Some(root.clone()));
+        let roots = cache.roots.lock().unwrap();
+        for key in [root.join("x/y/z"), root.join("x/y"), root.join("x"), root.clone()] {
+            let d = key.display();
+            assert_eq!(roots.get(key.as_os_str()), Some(&Some(root.clone())), "{d}");
+        }
+    }
 
     #[test]
     fn evaluates_nested_gitignores() {

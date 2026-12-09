@@ -240,6 +240,24 @@ fn start_location(
 
 /// Where the UI's remembered choices live, in the data directory.
 const TUI_STATE_FILE: &str = "tui-state.json";
+/// The last complete dashboard summary, shown at start until a current one arrives.
+const DASHBOARD_CACHE_FILE: &str = "tui-dashboard.json";
+
+/// The cached dashboard summary, if there is a readable one.
+fn load_dashboard_cache(path: &Path) -> Option<Box<bclean_model::DashboardSummary>> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_dashboard_cache(
+    path: &Path,
+    summary: &bclean_model::DashboardSummary,
+) -> std::io::Result<()> {
+    let json = serde_json::to_vec(summary).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(tmp, path)
+}
 
 /// Choices the UI remembers between sessions.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -317,6 +335,8 @@ fn browse(ctx: &Ctx, rt: &tokio::runtime::Runtime, path: Option<&Path>) -> anyho
     let (root, start_on_dashboard, initial_path) = start_location(ctx, path)?;
     let state_path = ctx.dirs.data.join(TUI_STATE_FILE);
     let state = TuiState::load(&state_path);
+    // A summary over every root says nothing about one filesystem (`-x`).
+    let cache_path = (!ctx.one_filesystem).then(|| ctx.dirs.data.join(DASHBOARD_CACHE_FILE));
     // Plain `bclean` (with `tui.start_view` left on auto) reopens the last view.
     let remember_view = path.is_none()
         && matches!(
@@ -339,6 +359,7 @@ fn browse(ctx: &Ctx, rt: &tokio::runtime::Runtime, path: Option<&Path>) -> anyho
             kept: state.review_kept.clone(),
             ignored: state.review_ignored.clone(),
         },
+        dashboard: cache_path.as_deref().and_then(load_dashboard_cache),
         ..tui_options(ctx, &root)
     };
     let exit = if ctx.no_daemon {
@@ -359,6 +380,11 @@ fn browse(ctx: &Ctx, rt: &tokio::runtime::Runtime, path: Option<&Path>) -> anyho
         .with_one_filesystem(ctx.one_filesystem);
         bclean_tui::run(backend, options)?
     };
+    if let (Some(path), Some(summary)) = (&cache_path, &exit.dashboard)
+        && let Err(e) = save_dashboard_cache(path, summary)
+    {
+        log::warn!("cannot cache the dashboard in {}: {e}", path.display());
+    }
     let mut next = TuiState::from_exit(&exit);
     if !remember_view {
         // The first view was implied (a path, or the config), not chosen.

@@ -52,6 +52,10 @@ pub struct DashboardSummary {
     pub growth_week: Vec<GrowthItem>,
     /// Recent cleaning and daemon health.
     pub activity: ActivitySummary,
+    /// Roots the summary should cover but left out because their index is not in memory
+    /// yet (a daemon that just started, or a root being rebuilt): the numbers are partial.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loading: Vec<PathBuf>,
 }
 
 /// One volume with its composition and trend.

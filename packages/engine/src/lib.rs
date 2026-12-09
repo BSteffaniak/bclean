@@ -1561,14 +1561,11 @@ impl Engine {
             let now = Instant::now();
             let mut allow = |path: &Path| cooldowns.get(path).is_none_or(|t| now >= *t);
             let result = refresh::refresh_dirs(&mut tree, &dirs, mode, &ctx, &mut allow);
-            if let Ok(Refresh::Partial { affected, .. }) = &result {
-                refresh::reclassify(&rules, &tree, &mut classes, affected);
-            }
-            (tree, classes, result, progress.snapshot().dirs)
+            (tree, result, progress.snapshot().dirs)
         })
         .await;
         Self::finish_refreshing(slot, &progress);
-        let (tree, classes, result, dirs_read) = match joined {
+        let (tree, result, dirs_read) = match joined {
             Ok(v) => v,
             Err(e) => {
                 // The tree may have been lost with the panicked task: rebuild it from scratch.
@@ -1576,7 +1573,12 @@ impl Engine {
                 return self.rescan_root_instead(slot, background).await;
             }
         };
-        slot.state.write().tree = Some(Arc::new(tree));
+        let tree = Arc::new(tree);
+        slot.state.write().tree = Some(Arc::clone(&tree));
+        if let Ok(Refresh::Partial { affected, .. }) = &result {
+            classes =
+                Self::reclassify_shared(slot, rules, tree, classes, affected, background).await;
+        }
         let (affected, subtree, deferred, costly) = match result? {
             Refresh::Full => {
                 log::info!("{} changed at its root; rescanning it", slot.root.display());
@@ -1615,6 +1617,33 @@ impl Engine {
             self.sync_outer(slot, affected).await;
         }
         Ok((snapshot, subtree))
+    }
+
+    /// Re-classifies `affected` in `tree`, which is back in `slot` already: classifying a
+    /// busy subtree takes seconds, and readers (the dashboard) left the root out while its
+    /// tree was taken.
+    async fn reclassify_shared(
+        slot: &RootSlot,
+        rules: Arc<RuleSet>,
+        tree: Arc<Tree>,
+        mut classes: BTreeMap<PathBuf, Classification>,
+        affected: &[PathBuf],
+        background: bool,
+    ) -> BTreeMap<PathBuf, Classification> {
+        let affected = affected.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            let _priority = bclean_scan::Background::enter_if(background);
+            refresh::reclassify(&rules, &tree, &mut classes, &affected);
+            classes
+        })
+        .await
+        {
+            Ok(updated) => updated,
+            Err(e) => {
+                log::error!("re-classifying {} failed: {e}", slot.root.display());
+                slot.state.read().classes.clone()
+            }
+        }
     }
 
     /// Records a completed refresh in `slot`: cooldowns and postponed directories, and the
