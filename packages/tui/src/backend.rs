@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bclean_model::{ActionSpec, AlertEvent, Classification, VolumeStats};
+use bclean_model::{
+    ActionSpec, AlertEvent, Classification, DashboardItem, SizeHistory, VolumeStats,
+};
 use bclean_tree::Tree;
 
 use crate::listing::ClassStore;
@@ -76,6 +78,18 @@ pub trait Backend: Send + 'static {
     fn open_root(&mut self, path: PathBuf) {
         let _ = path;
     }
+
+    /// Requests every reclaimable item under `under`, judged at the idle window last set
+    /// with [`Backend::set_safe_after`]. Answer with [`BackendEvent::Statuses`].
+    fn request_statuses(&mut self, under: PathBuf) {
+        let _ = under;
+    }
+
+    /// Requests the size history of the directories `paths` since `since` (Unix seconds),
+    /// with the cleans recorded meanwhile. Answer with [`BackendEvent::History`].
+    fn request_history(&mut self, paths: Vec<PathBuf>, since: i64) {
+        let _ = (paths, since);
+    }
 }
 
 impl<B: Backend + ?Sized> Backend for Box<B> {
@@ -108,6 +122,12 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     }
     fn open_root(&mut self, path: PathBuf) {
         (**self).open_root(path);
+    }
+    fn request_statuses(&mut self, under: PathBuf) {
+        (**self).request_statuses(under);
+    }
+    fn request_history(&mut self, paths: Vec<PathBuf>, since: i64) {
+        (**self).request_history(paths, since);
     }
 }
 
@@ -198,6 +218,19 @@ pub enum BackendEvent {
     Alerts(Vec<AlertEvent>),
     /// Backend / daemon status line.
     Status(BackendStatus),
+    /// Answer to [`Backend::request_statuses`].
+    Statuses {
+        /// The directory asked about.
+        under: PathBuf,
+        /// The idle window the items were judged at.
+        safe_after: Option<u64>,
+        /// Every reclaimable item under it, largest first.
+        items: Vec<DashboardItem>,
+    },
+    /// Answer to [`Backend::request_history`].
+    History(Box<SizeHistory>),
+    /// A breakdown computed by the UI's own worker thread (backends never send it).
+    Analysis(Arc<crate::analysis::Analysis>),
     /// A non-fatal error to show to the user.
     Error(String),
 }
@@ -273,10 +306,34 @@ pub enum ActionOverride {
 pub struct PlanRequest {
     /// Request id echoed back in [`CleanPlan::request_id`].
     pub request_id: u64,
-    /// Absolute paths to clean. Never contains a path and one of its descendants.
+    /// Absolute paths to clean. Never contains a path and one of its descendants. Ignored
+    /// when `safe` is set.
     pub paths: Vec<PathBuf>,
     /// Action selection.
     pub action: ActionOverride,
+    /// Plan what "clean safe" selects right now instead of `paths`: the backend finds the
+    /// paths itself, so the plan never comes from a dashboard computed for another window.
+    pub safe: Option<SafeSelection>,
+}
+
+/// What "clean safe" selects (see [`PlanRequest::safe`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SafeSelection {
+    /// Idle window (`None`: each rule's thresholds).
+    pub safe_after: Option<u64>,
+    /// Only what is under this directory (`None`: everything).
+    pub under: Option<PathBuf>,
+}
+
+impl SafeSelection {
+    /// Keeps the paths under [`Self::under`].
+    #[must_use]
+    pub fn filter(&self, mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        if let Some(under) = &self.under {
+            paths.retain(|p| p.starts_with(under));
+        }
+        paths
+    }
 }
 
 /// One item of a [`CleanPlan`].

@@ -238,13 +238,107 @@ fn start_location(
     })
 }
 
+/// Where the UI's remembered choices live, in the data directory.
+const TUI_STATE_FILE: &str = "tui-state.json";
+
+/// Choices the UI remembers between sessions.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TuiState {
+    /// The dashboard's clean-safe idle window (`None`: each rule's thresholds).
+    #[serde(default)]
+    safe_after_secs: Option<u64>,
+    /// The view shown last (when started without a path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view: Option<String>,
+    /// Map style: dense cushions instead of labeled tiles.
+    #[serde(default)]
+    map_dense: bool,
+    /// What the map colors by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    map_color: Option<String>,
+    /// Map depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    map_depth: Option<u8>,
+    /// Review items kept, until when (Unix seconds).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    review_kept: std::collections::BTreeMap<PathBuf, i64>,
+    /// Review items never to ask about again.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    review_ignored: std::collections::BTreeSet<PathBuf>,
+}
+
+impl TuiState {
+    fn map(&self) -> bclean_tui::MapState {
+        let defaults = bclean_tui::MapState::default();
+        bclean_tui::MapState {
+            dense: self.map_dense,
+            color: self
+                .map_color
+                .as_deref()
+                .and_then(bclean_tui::ColorBy::from_id)
+                .unwrap_or(defaults.color),
+            depth: self.map_depth.unwrap_or(defaults.depth).clamp(1, 4),
+            ..defaults
+        }
+    }
+
+    fn from_exit(exit: &bclean_tui::TuiExit) -> Self {
+        Self {
+            safe_after_secs: exit.safe_after,
+            view: Some(exit.view.id().to_owned()),
+            map_dense: exit.map.dense,
+            map_color: Some(exit.map.color.id().to_owned()),
+            map_depth: Some(exit.map.depth),
+            review_kept: exit.review.kept.clone(),
+            review_ignored: exit.review.ignored.clone(),
+        }
+    }
+}
+
+impl TuiState {
+    /// The remembered state; defaults when there is none (or it cannot be read).
+    fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(tmp, path)
+    }
+}
+
 /// Launches the interactive browser (daemon backend by default, local with `--no-daemon`).
 fn browse(ctx: &Ctx, rt: &tokio::runtime::Runtime, path: Option<&Path>) -> anyhow::Result<bool> {
     let (root, start_on_dashboard, initial_path) = start_location(ctx, path)?;
+    let state_path = ctx.dirs.data.join(TUI_STATE_FILE);
+    let state = TuiState::load(&state_path);
+    // Plain `bclean` (with `tui.start_view` left on auto) reopens the last view.
+    let remember_view = path.is_none()
+        && matches!(
+            ctx.settings.config().tui.start_view,
+            bclean_model::TuiStartView::Auto
+        );
     let options = bclean_tui::TuiOptions {
         start_on_dashboard,
         initial_path,
         one_filesystem: ctx.one_filesystem,
+        safe_after: state.safe_after_secs,
+        // A path on the command line opens the file list; otherwise the last view.
+        view: if remember_view {
+            state.view.as_deref().and_then(bclean_tui::View::from_id)
+        } else {
+            None
+        },
+        map: state.map(),
+        review: bclean_tui::ReviewMemory {
+            kept: state.review_kept.clone(),
+            ignored: state.review_ignored.clone(),
+        },
         ..tui_options(ctx, &root)
     };
     let exit = if ctx.no_daemon {
@@ -265,6 +359,19 @@ fn browse(ctx: &Ctx, rt: &tokio::runtime::Runtime, path: Option<&Path>) -> anyho
         .with_one_filesystem(ctx.one_filesystem);
         bclean_tui::run(backend, options)?
     };
+    let mut next = TuiState::from_exit(&exit);
+    if !remember_view {
+        // The first view was implied (a path, or the config), not chosen.
+        next.view.clone_from(&state.view);
+    }
+    if next != state
+        && let Err(e) = next.save(&state_path)
+    {
+        log::warn!(
+            "cannot remember the UI state in {}: {e}",
+            state_path.display()
+        );
+    }
     if !exit.marked.is_empty() {
         println!("{} path(s) were still marked:", exit.marked.len());
         for p in &exit.marked {

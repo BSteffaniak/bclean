@@ -4,25 +4,34 @@
 //! testable without a terminal; the runtime glue in `program.rs` only forwards events to it and
 //! asks `render.rs` to draw it.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use bclean_model::{ActionSpec, AlertEvent, Classification, DashboardSummary, VolumeStats};
+use bclean_model::{
+    ActionSpec, AlertEvent, Classification, DashboardSummary, SAFE_AFTER_STEPS, SizeHistory,
+    VolumeStats,
+};
 use bclean_tree::{EntryKind, NodeFlags, NodeId, SizeMode, Tree};
 use bmux_keyboard::{KeyCode, KeyStroke};
-use bmux_tui::event::{Event, MouseEventKind};
+use bmux_tui::event::Event;
 use bmux_tui::geometry::Rect;
-use bmux_tui_components::uniform_list::{UniformList, UniformListOutcome, UniformListState};
+use bmux_tui_components::uniform_list::UniformListState;
 
+use crate::analysis::{Analysis, AnalysisKey};
 use crate::backend::{
     ActionOverride, Backend, BackendEvent, BackendStatus, CleanPlan, CleanReport, EventSink,
-    ExecutionEvent, ItemOutcome, PlanRequest, ScanProgress,
+    ExecutionEvent, ItemOutcome, PlanRequest, SafeSelection, ScanProgress,
 };
 use crate::dashboard::{DashGroup, DashPanel, DashState};
+use crate::hits::{Hits, Target};
 use crate::listing::{
     ClassStore, Lens, LensFilter, ListingCache, ListingKey, SortBy, SortSpec, top_level_paths,
+};
+use crate::views::{
+    AgeState, MapState, ReviewMemory, ReviewState, StatusData, TimelineState, TypesState,
 };
 
 /// Where to land in a tree requested with [`Backend::open_root`].
@@ -55,6 +64,15 @@ pub struct TuiOptions {
     pub one_filesystem: bool,
     /// Minimum interval between frames (`None` = unthrottled).
     pub frame_interval: Option<Duration>,
+    /// Idle window "safe to clean" starts with (`None`: each rule's thresholds); callers
+    /// remember the last one ([`crate::TuiExit::safe_after`]).
+    pub safe_after: Option<u64>,
+    /// View to start in (overrides `start_on_dashboard`); callers remember the last one.
+    pub view: Option<View>,
+    /// Map and flame chart settings to start with (style, colors); callers remember them.
+    pub map: MapState,
+    /// Review decisions made in earlier sessions.
+    pub review: ReviewMemory,
 }
 
 impl Default for TuiOptions {
@@ -69,18 +87,15 @@ impl Default for TuiOptions {
             initial_path: None,
             one_filesystem: false,
             frame_interval: Some(Duration::from_millis(16)),
+            safe_after: None,
+            view: None,
+            map: MapState::default(),
+            review: ReviewMemory::default(),
         }
     }
 }
 
-/// Top-level screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    /// Directory browser / lenses.
-    Browser,
-    /// Volumes, alerts, daemon status.
-    Dashboard,
-}
+pub use crate::views::View;
 
 /// Severity of the transient status message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +199,11 @@ pub enum Modal {
         /// Items left out of the plan being rebuilt, carried over to it.
         excluded: BTreeSet<PathBuf>,
     },
+    /// Choosing the clean-safe idle window, each with what it would clean.
+    WindowPicker {
+        /// Highlighted entry of [`SAFE_AFTER_STEPS`].
+        cursor: usize,
+    },
     /// Plan review: a list of the items, the highlighted one's details, and confirmation.
     PlanPreview {
         /// The plan.
@@ -199,6 +219,21 @@ pub enum Modal {
     },
     /// Execution progress, then the report.
     Execution(ExecState),
+    /// Actions for one path, opened with a right click.
+    Menu(Menu),
+}
+
+/// The context menu (see [`Modal::Menu`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Menu {
+    /// The path it acts on.
+    pub path: PathBuf,
+    /// Where it was opened (terminal cell).
+    pub at: (u16, u16),
+    /// Its entries.
+    pub items: Vec<crate::mouse::MenuAction>,
+    /// Highlighted entry.
+    pub cursor: usize,
 }
 
 /// Outcome of handling one input event.
@@ -232,7 +267,7 @@ pub struct App<B: Backend> {
     pub(crate) filter_editing: bool,
     pub(crate) cwd: NodeId,
     pub(crate) rows: UniformListState,
-    lens_rows: BTreeMap<Lens, UniformListState>,
+    pub(crate) lens_rows: BTreeMap<Lens, UniformListState>,
     pub(crate) marked: BTreeSet<PathBuf>,
     pub(crate) explain_open: bool,
     pub(crate) modal: Option<Modal>,
@@ -241,11 +276,12 @@ pub struct App<B: Backend> {
     pub(crate) dashboard: Option<Box<DashboardSummary>>,
     pub(crate) dash: DashState,
     /// Idle time after which the dashboard counts items as unused (`None`: the rules'
-    /// thresholds), changed with `i`/`I`.
+    /// thresholds), chosen with `i`.
     pub(crate) safe_after: Option<u64>,
-    /// The open plan is the clean-safe plan, rebuilt when `safe_after` changes; `Some` while
-    /// waiting for the dashboard computed with the new window.
-    pub(crate) safe_plan: Option<SafePlan>,
+    /// The open (or pending) plan is the clean-safe plan, rebuilt for a new `safe_after`.
+    pub(crate) safe_plan: bool,
+    /// The open clean-safe plan covers only what is under this directory.
+    pub(crate) safe_under: Option<PathBuf>,
     /// Kind/category restriction of flat lenses (from a dashboard drill-down).
     pub(crate) lens_filter: Option<LensFilter>,
     initial_path: Option<PathBuf>,
@@ -257,7 +293,7 @@ pub struct App<B: Backend> {
     pub(crate) status: Option<BackendStatus>,
     pub(crate) message: Option<(String, MessageLevel)>,
     pub(crate) expanding: BTreeSet<PathBuf>,
-    enter_after_expand: Option<PathBuf>,
+    pub(crate) enter_after_expand: Option<PathBuf>,
     requested: BTreeSet<PathBuf>,
     next_request_id: u64,
     /// Rows available to the list in the last frame (for paging).
@@ -266,21 +302,88 @@ pub struct App<B: Backend> {
     pub(crate) list_area: Rect,
     /// Animation counter.
     pub(crate) tick: u64,
+    /// The UI's own event sink (for its worker threads).
+    pub(crate) sink: EventSink,
+    /// Mouse targets of the frame being painted.
+    pub(crate) hits: RefCell<Hits>,
+    /// Mouse targets of the last painted frame (input is routed against these).
+    pub(crate) frame_hits: Hits,
+    /// Layer of the interaction regions being painted (modals paint above).
+    pub(crate) hit_layer: Cell<i16>,
+    /// Target under the mouse pointer.
+    pub(crate) hover: Option<Target>,
+    /// Last click (for double clicks).
+    pub(crate) last_click: Option<(Target, Instant)>,
+    /// Drag in progress.
+    pub(crate) drag: Option<crate::mouse::Drag>,
+    /// Row a shift-click range starts from.
+    pub(crate) anchor: Option<usize>,
+    /// Divider positions (percent of the width left of them).
+    pub(crate) splits: Splits,
+    pub(crate) map: MapState,
+    pub(crate) types: TypesState,
+    pub(crate) age: AgeState,
+    pub(crate) timeline: TimelineState,
+    pub(crate) review: ReviewState,
+    pub(crate) memory: ReviewMemory,
+    /// Type and age breakdown of the scope.
+    pub(crate) analysis: Option<Arc<Analysis>>,
+    /// Breakdown being computed, and when it started.
+    pub(crate) analysis_pending: Option<(AnalysisKey, Instant)>,
+    /// Status of every reclaimable item under the browsed root.
+    pub(crate) statuses: Option<StatusData>,
+    /// When statuses were last requested, and for which window.
+    pub(crate) statuses_requested: Option<(Instant, Option<u64>, PathBuf)>,
+    /// Size history for the timeline, and what was asked for.
+    pub(crate) history: Option<Box<SizeHistory>>,
+    pub(crate) history_requested: Option<(Vec<PathBuf>, i64, Instant)>,
+    /// Tiles or bars of the last map or flame chart drawn (for moving with the arrow keys).
+    pub(crate) node_layout: Vec<(Rect, PathBuf)>,
+    /// Columns of the last timeline drawn.
+    pub(crate) node_layout_width: usize,
+}
+
+/// Divider positions, in percent of the width left of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Splits {
+    /// Overview columns.
+    pub overview: u16,
+    /// File list vs explain panel.
+    pub explain: u16,
+    /// Type list vs its files.
+    pub types: u16,
+}
+
+impl Default for Splits {
+    fn default() -> Self {
+        Self {
+            overview: 55,
+            explain: 60,
+            types: 55,
+        }
+    }
 }
 
 impl<B: Backend> App<B> {
     /// Creates the app and starts the backend with `sink`.
     pub fn new(mut backend: B, options: TuiOptions, sink: EventSink) -> Self {
+        let ui_sink = sink.clone();
         backend.start(sink);
+        backend.set_safe_after(options.safe_after);
         backend.refresh_dashboard();
         let initial_path = options.initial_path.clone();
+        let safe_after = options.safe_after;
+        let map = options.map.clone();
+        let mut memory = options.review.clone();
+        memory.expire(crate::analysis::unix_now());
+        let view = options.view.unwrap_or(if options.start_on_dashboard {
+            View::Overview
+        } else {
+            View::Files
+        });
         Self {
             backend,
-            view: if options.start_on_dashboard {
-                View::Dashboard
-            } else {
-                View::Browser
-            },
+            view,
             lens: options.lens,
             sort: options.sort,
             apparent: options.apparent,
@@ -303,8 +406,9 @@ impl<B: Backend> App<B> {
             volumes: Vec::new(),
             alerts: Vec::new(),
             dashboard: None,
-            safe_after: None,
-            safe_plan: None,
+            safe_after,
+            safe_plan: false,
+            safe_under: None,
             dash: DashState::default(),
             lens_filter: None,
             initial_path,
@@ -319,7 +423,48 @@ impl<B: Backend> App<B> {
             viewport_rows: 20,
             list_area: Rect::new(0, 0, 0, 0),
             tick: 0,
+            sink: ui_sink,
+            hits: RefCell::new(Hits::default()),
+            frame_hits: Hits::default(),
+            hit_layer: Cell::new(0),
+            hover: None,
+            last_click: None,
+            drag: None,
+            anchor: None,
+            splits: Splits::default(),
+            map,
+            types: TypesState::default(),
+            age: AgeState::default(),
+            timeline: TimelineState::default(),
+            review: ReviewState::default(),
+            memory,
+            analysis: None,
+            analysis_pending: None,
+            statuses: None,
+            statuses_requested: None,
+            history: None,
+            history_requested: None,
+            node_layout: Vec::new(),
+            node_layout_width: 0,
         }
+    }
+
+    /// Map and flame chart settings (to remember between sessions).
+    #[must_use]
+    pub const fn map_state(&self) -> &MapState {
+        &self.map
+    }
+
+    /// Review decisions (to remember between sessions).
+    #[must_use]
+    pub const fn review_memory(&self) -> &ReviewMemory {
+        &self.memory
+    }
+
+    /// The clean-safe idle window (`None`: each rule's thresholds).
+    #[must_use]
+    pub const fn safe_after(&self) -> Option<u64> {
+        self.safe_after
     }
 
     /// The backend (for tests and integration).
@@ -384,7 +529,7 @@ impl<B: Backend> App<B> {
         self.classes.get(id).map(AsRef::as_ref)
     }
 
-    fn listing_key(&self) -> ListingKey {
+    pub(crate) fn listing_key(&self) -> ListingKey {
         let class_sensitive = self.lens.is_flat() || self.sort.by == SortBy::Score;
         ListingKey {
             dir: self.cwd,
@@ -422,12 +567,12 @@ impl<B: Backend> App<B> {
         listing.get(self.rows.selected).copied()
     }
 
-    fn clamp_rows(&mut self) {
+    pub(crate) fn clamp_rows(&mut self) {
         let len = self.listing().len();
         self.rows.clamp(len, self.viewport_rows);
     }
 
-    fn select_node(&mut self, id: NodeId) {
+    pub(crate) fn select_node(&mut self, id: NodeId) {
         let listing = self.listing();
         if let Some(index) = listing.iter().position(|n| *n == id) {
             self.rows.selected = index;
@@ -435,7 +580,7 @@ impl<B: Backend> App<B> {
         self.clamp_rows();
     }
 
-    fn info(&mut self, text: impl Into<String>, level: MessageLevel) {
+    pub(crate) fn info(&mut self, text: impl Into<String>, level: MessageLevel) {
         self.message = Some((text.into(), level));
     }
 
@@ -460,17 +605,27 @@ impl<B: Backend> App<B> {
             BackendEvent::Execution(event) => self.apply_execution(event),
             BackendEvent::Dashboard(summary) => {
                 self.dash.clamp(&summary);
-                let rebuild = self.safe_plan == Some(SafePlan::Waiting)
-                    && summary.safe_after_secs == self.safe_after;
                 self.dashboard = Some(summary);
-                if rebuild {
-                    self.modal = None;
-                    self.dash_clean_safe();
-                }
             }
             BackendEvent::Volumes(volumes) => self.volumes = volumes,
             BackendEvent::Alerts(alerts) => self.alerts = alerts,
             BackendEvent::Status(status) => self.status = Some(status),
+            BackendEvent::Statuses {
+                under,
+                safe_after,
+                items,
+            } => self.statuses = Some(StatusData::new(under, safe_after, items)),
+            BackendEvent::History(history) => self.history = Some(history),
+            BackendEvent::Analysis(analysis) => {
+                if self
+                    .analysis_pending
+                    .as_ref()
+                    .is_some_and(|(key, _)| Some(key) == analysis.key.as_ref())
+                {
+                    self.analysis_pending = None;
+                }
+                self.analysis = Some(analysis);
+            }
             BackendEvent::Error(error) => {
                 if let Some(Modal::PlanPending { .. }) = self.modal {
                     self.modal = None;
@@ -480,9 +635,10 @@ impl<B: Backend> App<B> {
         }
         self.clamp_rows();
         self.request_visible_classifications();
+        self.sync_view_data();
     }
 
-    const fn defer_tree_updates(&self) -> bool {
+    pub(crate) const fn defer_tree_updates(&self) -> bool {
         matches!(
             self.modal,
             Some(Modal::PlanPreview { .. } | Modal::Execution(_) | Modal::PlanPending { .. })
@@ -491,7 +647,7 @@ impl<B: Backend> App<B> {
 
     /// Applies a new tree (with its classifications, already indexed against it), or keeps
     /// it for later while a plan or execution is shown.
-    fn receive_tree(&mut self, tree: Arc<Tree>, classes: Option<ClassStore>) {
+    pub(crate) fn receive_tree(&mut self, tree: Arc<Tree>, classes: Option<ClassStore>) {
         if !self.defer_tree_updates() {
             self.replace_tree(tree, classes);
             return;
@@ -505,7 +661,7 @@ impl<B: Backend> App<B> {
         self.pending_tree = Some((tree, classes));
     }
 
-    fn replace_tree(&mut self, tree: Arc<Tree>, classes: Option<ClassStore>) {
+    pub(crate) fn replace_tree(&mut self, tree: Arc<Tree>, classes: Option<ClassStore>) {
         let (cwd_path, selected_path) = match self.pending_position.take() {
             Some(pending) if pending.root == tree.root_path() => {
                 if self
@@ -553,7 +709,7 @@ impl<B: Backend> App<B> {
     /// Settles expansions that a new tree completed. The daemon backend reports an expansion
     /// only by publishing the updated tree (no [`BackendEvent::Expanded`]), so without this the
     /// directory stayed "expanding…" forever and was never entered.
-    fn resolve_expansions(&mut self) {
+    pub(crate) fn resolve_expansions(&mut self) {
         let Some(tree) = self.tree.clone() else {
             return;
         };
@@ -585,7 +741,7 @@ impl<B: Backend> App<B> {
         }
     }
 
-    fn capture_position(&mut self) -> (Option<PathBuf>, Option<PathBuf>) {
+    pub(crate) fn capture_position(&mut self) -> (Option<PathBuf>, Option<PathBuf>) {
         let selected = self.selected();
         let Some(tree) = self.tree.as_deref() else {
             return (None, None);
@@ -599,7 +755,7 @@ impl<B: Backend> App<B> {
 
     /// Re-establishes the position after the tree changed, re-indexing the classifications
     /// against it unless they came `indexed` with it.
-    fn on_tree_changed(
+    pub(crate) fn on_tree_changed(
         &mut self,
         cwd_path: Option<PathBuf>,
         selected_path: Option<PathBuf>,
@@ -626,7 +782,7 @@ impl<B: Backend> App<B> {
         }
     }
 
-    fn apply_expanded(&mut self, path: &Path, subtree: &Arc<Tree>) {
+    pub(crate) fn apply_expanded(&mut self, path: &Path, subtree: &Arc<Tree>) {
         self.expanding.remove(path);
         let (cwd_path, selected_path) = self.capture_position();
         let Some(tree_arc) = self.tree.as_mut() else {
@@ -659,7 +815,7 @@ impl<B: Backend> App<B> {
         }
     }
 
-    fn apply_plan(&mut self, plan: CleanPlan) {
+    pub(crate) fn apply_plan(&mut self, plan: CleanPlan) {
         let Some(Modal::PlanPending {
             request_id,
             paths,
@@ -678,6 +834,13 @@ impl<B: Backend> App<B> {
             });
             return;
         }
+        // A clean-safe plan was asked for by window, not paths: rebuilding it with another
+        // action keeps exactly these items.
+        let paths = if self.safe_plan {
+            plan.items.iter().map(|i| i.path.clone()).collect()
+        } else {
+            paths
+        };
         self.modal = Some(Modal::PlanPreview {
             plan,
             paths,
@@ -687,7 +850,7 @@ impl<B: Backend> App<B> {
         });
     }
 
-    fn apply_execution(&mut self, event: ExecutionEvent) {
+    pub(crate) fn apply_execution(&mut self, event: ExecutionEvent) {
         let Some(Modal::Execution(exec)) = self.modal.as_mut() else {
             return;
         };
@@ -725,12 +888,13 @@ impl<B: Backend> App<B> {
                 exec.current_progress = None;
                 exec.report = Some(report);
                 self.backend.refresh_dashboard();
+                self.statuses_requested = None;
             }
         }
     }
 
     /// Removes a cleaned path from the local tree so the UI reflects it immediately.
-    fn remove_path_locally(&mut self, path: &Path) {
+    pub(crate) fn remove_path_locally(&mut self, path: &Path) {
         self.marked.retain(|m| !m.starts_with(path));
         let (cwd_path, selected_path) = self.capture_position();
         let Some(tree_arc) = self.tree.as_mut() else {
@@ -754,31 +918,14 @@ impl<B: Backend> App<B> {
             Event::Key(stroke) => {
                 let handled = self.handle_key(*stroke);
                 self.request_visible_classifications();
+                self.sync_view_data();
                 handled
             }
             Event::Mouse(mouse) => {
-                if self.modal.is_none() && self.view == View::Browser {
-                    let list = UniformList::new("rows", self.listing().len());
-                    if list.handle_event(self.list_area, &mut self.rows, event)
-                        == UniformListOutcome::Ignored
-                    {
-                        return Handled::Ignored;
-                    }
-                    self.request_visible_classifications();
-                    return Handled::Redraw;
-                }
-                let delta = match mouse.kind {
-                    MouseEventKind::ScrollUp => -3,
-                    MouseEventKind::ScrollDown => 3,
-                    _ => return Handled::Ignored,
-                };
-                if let Some(Modal::PlanPreview { plan, cursor, .. }) = self.modal.as_mut() {
-                    *cursor = cursor
-                        .saturating_add_signed(delta)
-                        .min(plan.items.len().saturating_sub(1));
-                    return Handled::Redraw;
-                }
-                Handled::Ignored
+                let handled = self.handle_mouse(mouse, event);
+                self.request_visible_classifications();
+                self.sync_view_data();
+                handled
             }
             Event::Resize(_) => {
                 self.clamp_rows();
@@ -796,6 +943,7 @@ impl<B: Backend> App<B> {
     /// Advances animations; returns `true` if a redraw is useful.
     pub fn on_tick(&mut self) -> bool {
         self.tick = self.tick.wrapping_add(1);
+        self.sync_view_data();
         let scanning = self.progress.as_ref().is_some_and(|p| p.running);
         let executing = matches!(&self.modal, Some(Modal::Execution(e)) if e.report.is_none());
         scanning || executing || matches!(self.modal, Some(Modal::PlanPending { .. }))
@@ -817,13 +965,197 @@ impl<B: Backend> App<B> {
         if self.modal.is_some() {
             return self.handle_modal_key(&key);
         }
+        if let Some(handled) = self.handle_global_key(&key) {
+            return handled;
+        }
         match self.view {
-            View::Dashboard => self.handle_dashboard_key(&key),
-            View::Browser => self.handle_browser_key(&key),
+            View::Overview => self.handle_dashboard_key(&key),
+            View::Files => self.handle_browser_key(&key),
+            View::Map => self.handle_map_key(&key, false),
+            View::Flame => self.handle_map_key(&key, true),
+            View::Types => self.handle_types_key(&key),
+            View::Age => self.handle_age_key(&key),
+            View::Timeline => self.handle_timeline_key(&key),
+            View::Review => self.handle_review_key(&key),
         }
     }
 
-    fn handle_filter_key(&mut self, key: &Key) -> Option<Handled> {
+    /// Keys that work in every view: the number keys and `[` `]` switch views.
+    pub(crate) fn handle_global_key(&mut self, key: &Key) -> Option<Handled> {
+        match key.ch() {
+            Some(c @ '1'..='8') => {
+                let index = c as usize - '1' as usize;
+                self.set_view(View::ALL[index]);
+            }
+            Some('[') => self.set_view(self.view.cycle(true)),
+            Some(']') => self.set_view(self.view.cycle(false)),
+            _ => return None,
+        }
+        Some(Handled::Redraw)
+    }
+
+    /// Switches to `view`, asking for whatever it shows.
+    pub(crate) fn set_view(&mut self, view: View) {
+        if view == self.view {
+            return;
+        }
+        self.view = view;
+        self.drag = None;
+        if view == View::Overview {
+            self.backend.refresh_dashboard();
+        }
+        self.sync_view_data();
+    }
+
+    /// Sets the scope (the directory every scoped view shows) to `id`.
+    pub(crate) fn set_scope(&mut self, id: NodeId) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let id = if tree.kind(id) == EntryKind::Dir {
+            id
+        } else {
+            tree.parent(id).unwrap_or(NodeId::ROOT)
+        };
+        if self.lens.is_flat() {
+            self.lens_rows.insert(self.lens, self.rows);
+            self.lens = Lens::All;
+            self.lens_filter = None;
+        }
+        self.filter.clear();
+        self.enter_dir(id);
+    }
+
+    /// Opens the scope's parent; returns `false` at the top.
+    pub(crate) fn scope_up(&mut self) -> bool {
+        let Some(tree) = self.tree.clone() else {
+            return false;
+        };
+        let Some(parent) = tree.parent(self.cwd) else {
+            return false;
+        };
+        let child = self.cwd;
+        self.set_scope(parent);
+        self.map.selected = Some(tree.path(child));
+        self.select_node(child);
+        true
+    }
+
+    /// Requests what the current view shows and is missing or stale: statuses for the map,
+    /// flame chart and review queue, a breakdown for types and age, history for the timeline.
+    pub(crate) fn sync_view_data(&mut self) {
+        match self.view {
+            View::Map | View::Flame | View::Review => self.ensure_statuses(),
+            View::Types | View::Age => self.ensure_analysis(),
+            View::Timeline => self.ensure_history(),
+            View::Overview | View::Files => {}
+        }
+    }
+
+    pub(crate) fn ensure_statuses(&mut self) {
+        let Some(root) = self.tree.as_deref().map(|t| t.root_path().to_path_buf()) else {
+            return;
+        };
+        let fresh = self
+            .statuses_requested
+            .as_ref()
+            .is_some_and(|(at, window, under)| {
+                *window == self.safe_after
+                    && *under == root
+                    && at.elapsed() < Duration::from_secs(15)
+            });
+        if fresh {
+            return;
+        }
+        self.statuses_requested = Some((Instant::now(), self.safe_after, root.clone()));
+        self.backend.request_statuses(root);
+    }
+
+    pub(crate) fn ensure_analysis(&mut self) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let key = AnalysisKey {
+            tree_gen: self.tree_gen,
+            dir: tree.path(self.cwd),
+            apparent: self.apparent,
+        };
+        if self.analysis.as_ref().and_then(|a| a.key.as_ref()) == Some(&key) {
+            return;
+        }
+        if let Some((pending, started)) = &self.analysis_pending {
+            if *pending == key {
+                return;
+            }
+            // One at a time; a new tree of the same directory waits a little so live updates
+            // do not keep a worker busy.
+            let same_dir = pending.dir == key.dir && pending.apparent == key.apparent;
+            if started.elapsed() < Duration::from_secs(if same_dir { 10 } else { 0 }) {
+                return;
+            }
+        }
+        let shown_dir = self
+            .analysis
+            .as_ref()
+            .and_then(|a| a.key.as_ref())
+            .is_some_and(|k| k.dir == key.dir && k.apparent == key.apparent);
+        if shown_dir
+            && self
+                .analysis_pending
+                .as_ref()
+                .is_some_and(|(_, started)| started.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        let dir = self.cwd;
+        let now = crate::analysis::unix_now();
+        if tree.info(dir).items < crate::analysis::BACKGROUND_ENTRIES {
+            self.analysis = Some(Arc::new(crate::analysis::analyze(&tree, dir, key, now)));
+            self.analysis_pending = None;
+            return;
+        }
+        self.analysis_pending = Some((key.clone(), Instant::now()));
+        let sink = self.sink.clone();
+        std::thread::spawn(move || {
+            let analysis = crate::analysis::analyze(&tree, dir, key, now);
+            sink.send(BackendEvent::Analysis(Arc::new(analysis)));
+        });
+    }
+
+    pub(crate) fn ensure_history(&mut self) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let mode = self.size_mode();
+        let mut children: Vec<NodeId> = tree
+            .children(self.cwd)
+            .filter(|id| tree.kind(*id) == EntryKind::Dir)
+            .collect();
+        children.sort_by_key(|id| std::cmp::Reverse(tree.size(*id, mode)));
+        let mut paths = vec![tree.path(self.cwd)];
+        paths.extend(
+            children
+                .into_iter()
+                .take(crate::timeline::SERIES)
+                .map(|id| tree.path(id)),
+        );
+        let since = crate::analysis::unix_now() - i64::from(self.timeline.days()) * 86_400;
+        let fresh = self
+            .history_requested
+            .as_ref()
+            .is_some_and(|(asked, asked_since, at)| {
+                asked.first() == paths.first()
+                    && (since - asked_since).abs() < 3_600
+                    && at.elapsed() < Duration::from_secs(300)
+            });
+        if fresh {
+            return;
+        }
+        self.history_requested = Some((paths.clone(), since, Instant::now()));
+        self.backend.request_history(paths, since);
+    }
+
+    pub(crate) fn handle_filter_key(&mut self, key: &Key) -> Option<Handled> {
         match key.code {
             KeyCode::Enter => self.filter_editing = false,
             KeyCode::Escape => {
@@ -845,12 +1177,12 @@ impl<B: Backend> App<B> {
         Some(Handled::Redraw)
     }
 
-    fn on_filter_changed(&mut self) {
+    pub(crate) fn on_filter_changed(&mut self) {
         self.rows = UniformListState::new();
         self.clamp_rows();
     }
 
-    fn handle_dashboard_key(&mut self, key: &Key) -> Handled {
+    pub(crate) fn handle_dashboard_key(&mut self, key: &Key) -> Handled {
         let len = self.dashboard.as_deref().map_or(0, |summary| {
             crate::dashboard::rows(summary, &self.dash, self.dash.focus)
         });
@@ -864,7 +1196,7 @@ impl<B: Backend> App<B> {
             KeyCode::End => self.dash.jump(true, len),
             KeyCode::Enter | KeyCode::Right => self.dash_open(),
             KeyCode::Space => self.dash_toggle_mark(),
-            KeyCode::Escape => self.view = View::Browser,
+            KeyCode::Escape => self.set_view(View::Files),
             KeyCode::Char(_) if !key.ctrl => match key.ch() {
                 Some('q') => return Handled::Quit,
                 Some('k') => self.dash.move_by(-1, len),
@@ -872,9 +1204,9 @@ impl<B: Backend> App<B> {
                 Some('g') => self.dash.jump(false, len),
                 Some('G') => self.dash.jump(true, len),
                 Some('l') => self.dash_open(),
-                Some('D' | 'b') => self.view = View::Browser,
+                Some('D' | 'b') => self.set_view(View::Files),
                 Some('c') => self.dash_clean_safe(),
-                Some('i') => self.step_safe_after(false),
+                Some('i') => self.open_window_picker(),
                 Some('I') => self.step_safe_after(true),
                 Some('p') => self.dash_plan(),
                 Some('x') => {
@@ -905,7 +1237,7 @@ impl<B: Backend> App<B> {
         Handled::Redraw
     }
 
-    fn clamp_dash(&mut self) {
+    pub(crate) fn clamp_dash(&mut self) {
         if let Some(summary) = self.dashboard.as_deref() {
             self.dash.clamp(summary);
         }
@@ -913,7 +1245,7 @@ impl<B: Backend> App<B> {
 
     /// Paths behind the focused dashboard row: a candidate, or a project's reclaimable entries
     /// (never the project itself).
-    fn dash_row_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn dash_row_paths(&self) -> Vec<PathBuf> {
         let Some(summary) = self.dashboard.as_deref() else {
             return Vec::new();
         };
@@ -933,7 +1265,7 @@ impl<B: Backend> App<B> {
         }
     }
 
-    fn dash_toggle_mark(&mut self) {
+    pub(crate) fn dash_toggle_mark(&mut self) {
         let paths = self.dash_row_paths();
         if paths.is_empty() {
             self.info(
@@ -955,7 +1287,7 @@ impl<B: Backend> App<B> {
         }
     }
 
-    fn dash_plan(&mut self) {
+    pub(crate) fn dash_plan(&mut self) {
         let paths = if self.marked.is_empty() {
             self.dash_row_paths()
         } else {
@@ -971,30 +1303,46 @@ impl<B: Backend> App<B> {
         self.request_plan(paths, ActionOverride::RuleDefault);
     }
 
-    fn dash_clean_safe(&mut self) {
-        let paths = self
-            .dashboard
-            .as_deref()
-            .map(|s| s.reclaimable.safe_paths.clone())
-            .unwrap_or_default();
-        if paths.is_empty() {
-            self.safe_plan = None;
-            self.info(
-                format!(
-                    "nothing is safe to clean when idle {} (i to change)",
-                    safe_after_label(self.safe_after)
-                ),
-                MessageLevel::Info,
-            );
-            return;
-        }
-        self.request_plan(paths, ActionOverride::RuleDefault);
-        self.safe_plan = Some(SafePlan::Open);
+    /// Opens the review of what "clean safe" takes at the current idle window. The backend
+    /// selects it afresh, so it always matches the window shown, however recently changed.
+    pub(crate) fn dash_clean_safe(&mut self) {
+        self.safe_under = None;
+        self.request_safe_plan(ActionOverride::RuleDefault, BTreeSet::new());
     }
 
-    /// Steps the clean-safe idle window (`i` shorter, `I` longer) and refetches the
-    /// dashboard; an open clean-safe plan is rebuilt once it arrives.
-    fn step_safe_after(&mut self, longer: bool) {
+    /// Like [`Self::dash_clean_safe`], for what is under the scope only.
+    pub(crate) fn clean_safe_in_scope(&mut self) {
+        self.safe_under = self.tree.as_deref().map(|t| t.path(self.cwd));
+        self.request_safe_plan(ActionOverride::RuleDefault, BTreeSet::new());
+    }
+
+    pub(crate) fn request_safe_plan(
+        &mut self,
+        action: ActionOverride,
+        excluded: BTreeSet<PathBuf>,
+    ) {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        self.safe_plan = true;
+        self.modal = Some(Modal::PlanPending {
+            request_id,
+            paths: Vec::new(),
+            action: action.clone(),
+            excluded,
+        });
+        self.backend.build_plan(PlanRequest {
+            request_id,
+            paths: Vec::new(),
+            action,
+            safe: Some(SafeSelection {
+                safe_after: self.safe_after,
+                under: self.safe_under.clone(),
+            }),
+        });
+    }
+
+    /// Steps the clean-safe idle window (`I` longer; shorter in the plan review with `i`).
+    pub(crate) fn step_safe_after(&mut self, longer: bool) {
         let index = SAFE_AFTER_STEPS
             .iter()
             .position(|s| *s == self.safe_after)
@@ -1004,21 +1352,80 @@ impl<B: Backend> App<B> {
         } else {
             (index + 1) % SAFE_AFTER_STEPS.len()
         };
-        self.safe_after = SAFE_AFTER_STEPS[next];
-        self.backend.set_safe_after(self.safe_after);
+        self.set_safe_after(SAFE_AFTER_STEPS[next]);
+    }
+
+    /// Sets the clean-safe idle window: the dashboard is recomputed for it right away (its
+    /// safe total shows at once, from [`bclean_model::ReclaimSummary::windows`]), and an open
+    /// clean-safe review is rebuilt for it.
+    pub(crate) fn set_safe_after(&mut self, window: Option<u64>) {
+        self.safe_after = window;
+        self.backend.set_safe_after(window);
         self.backend.refresh_dashboard();
-        if self.safe_plan.is_some() {
-            self.safe_plan = Some(SafePlan::Waiting);
+        self.statuses_requested = None;
+        if self.safe_plan {
+            let (action, excluded) = match self.modal.take() {
+                Some(
+                    Modal::PlanPreview {
+                        action, excluded, ..
+                    }
+                    | Modal::PlanPending {
+                        action, excluded, ..
+                    },
+                ) => (action, excluded),
+                other => {
+                    self.modal = other;
+                    (ActionOverride::RuleDefault, BTreeSet::new())
+                }
+            };
+            self.request_safe_plan(action, excluded);
         }
-        self.info(
-            format!("safe when idle {}", safe_after_label(self.safe_after)),
-            MessageLevel::Info,
-        );
+    }
+
+    pub(crate) fn open_window_picker(&mut self) {
+        let cursor = SAFE_AFTER_STEPS
+            .iter()
+            .position(|s| *s == self.safe_after)
+            .unwrap_or(0);
+        self.modal = Some(Modal::WindowPicker { cursor });
+    }
+
+    /// Keys of the idle-window picker: move, choose, or choose and review what it cleans.
+    pub(crate) fn handle_window_picker_key(&mut self, key: &Key, cursor: usize) -> Handled {
+        let last = SAFE_AFTER_STEPS.len() - 1;
+        let cursor = match (key.code, key.ch()) {
+            (KeyCode::Escape, _) | (_, Some('q')) => {
+                self.modal = None;
+                return Handled::Redraw;
+            }
+            (KeyCode::Enter, _) => {
+                self.modal = None;
+                self.set_safe_after(SAFE_AFTER_STEPS[cursor]);
+                self.info(
+                    format!("safe when idle {}", safe_after_label(self.safe_after)),
+                    MessageLevel::Info,
+                );
+                return Handled::Redraw;
+            }
+            (_, Some('c')) => {
+                self.modal = None;
+                self.set_safe_after(SAFE_AFTER_STEPS[cursor]);
+                self.dash_clean_safe();
+                return Handled::Redraw;
+            }
+            (KeyCode::Up, _) | (_, Some('k' | 'I')) => cursor.saturating_sub(1),
+            (KeyCode::Down, _) | (_, Some('j' | 'i')) => (cursor + 1).min(last),
+            (KeyCode::Home, _) | (_, Some('g')) => 0,
+            (KeyCode::End, _) | (_, Some('G')) => last,
+            _ => return Handled::Ignored,
+        };
+        self.modal = Some(Modal::WindowPicker { cursor });
+        Handled::Redraw
     }
 
     /// Drills into the focused dashboard row: a kind or ecosystem opens the Reclaimable lens
     /// filtered to it; a candidate, project, or growing directory opens it in the browser.
-    fn dash_open(&mut self) {
+    pub(crate) fn dash_open(&mut self) {
         let Some(summary) = self.dashboard.clone() else {
             return;
         };
@@ -1035,7 +1442,7 @@ impl<B: Backend> App<B> {
                 let Some(filter) = filter else {
                     return;
                 };
-                self.view = View::Browser;
+                self.view = View::Files;
                 self.set_lens(Lens::Reclaimable);
                 self.lens_filter = Some(filter);
                 self.filter.clear();
@@ -1061,7 +1468,7 @@ impl<B: Backend> App<B> {
     }
 
     /// Opens the browser at `path`: inside it (`enter`), or at its parent with it selected.
-    fn show_in_browser(&mut self, path: &Path, enter: bool) {
+    pub(crate) fn show_in_browser(&mut self, path: &Path, enter: bool) {
         let Some(tree) = self.tree.clone() else {
             self.info("the index is still loading", MessageLevel::Info);
             return;
@@ -1078,7 +1485,7 @@ impl<B: Backend> App<B> {
             );
             return;
         };
-        self.view = View::Browser;
+        self.view = View::Files;
         self.lens_rows.insert(self.lens, self.rows);
         self.lens = Lens::All;
         self.lens_filter = None;
@@ -1100,7 +1507,7 @@ impl<B: Backend> App<B> {
     }
 
     #[allow(clippy::too_many_lines)] // one flat key map reads best
-    fn handle_browser_key(&mut self, key: &Key) -> Handled {
+    pub(crate) fn handle_browser_key(&mut self, key: &Key) -> Handled {
         let len = self.listing().len();
         let viewport = self.viewport_rows;
         match key.code {
@@ -1161,10 +1568,7 @@ impl<B: Backend> App<B> {
                     Some('/') => self.filter_editing = true,
                     Some('i') => self.explain_open = !self.explain_open,
                     Some('?') => self.modal = Some(Modal::Help { scroll: 0 }),
-                    Some('D') => {
-                        self.view = View::Dashboard;
-                        self.backend.refresh_dashboard();
-                    }
+                    Some('D') => self.set_view(View::Overview),
                     Some('x') => {
                         let count = self.marked.len();
                         self.marked.clear();
@@ -1173,10 +1577,6 @@ impl<B: Backend> App<B> {
                     Some('p') => self.request_plan_for_marked(),
                     Some('d') => self.request_delete_selected(),
                     Some('r') => self.rescan_current(),
-                    Some(c @ '1'..='5') => {
-                        let index = c as usize - '1' as usize;
-                        self.set_lens(Lens::ALL[index]);
-                    }
                     _ => return Handled::Ignored,
                 }
             }
@@ -1185,7 +1585,7 @@ impl<B: Backend> App<B> {
         Handled::Redraw
     }
 
-    fn set_sort(&mut self, by: SortBy) {
+    pub(crate) fn set_sort(&mut self, by: SortBy) {
         let selected = self.selected();
         self.sort = self.sort.toggled(by);
         if let Some(id) = selected {
@@ -1193,7 +1593,7 @@ impl<B: Backend> App<B> {
         }
     }
 
-    fn set_lens(&mut self, lens: Lens) {
+    pub(crate) fn set_lens(&mut self, lens: Lens) {
         if !lens.available() {
             self.info(
                 "\"grew since…\" needs index history (not available yet)",
@@ -1218,13 +1618,13 @@ impl<B: Backend> App<B> {
         self.clamp_rows();
     }
 
-    fn enter_dir(&mut self, id: NodeId) {
+    pub(crate) fn enter_dir(&mut self, id: NodeId) {
         self.cwd = id;
         self.rows = UniformListState::new();
         self.clamp_rows();
     }
 
-    fn open_selected(&mut self) {
+    pub(crate) fn open_selected(&mut self) {
         let Some(id) = self.selected() else {
             return;
         };
@@ -1265,7 +1665,7 @@ impl<B: Backend> App<B> {
     }
 
     /// Opens the drive mounted at `id` (another filesystem) as the browsed root.
-    fn open_drive(&mut self, tree: &Tree, id: NodeId) {
+    pub(crate) fn open_drive(&mut self, tree: &Tree, id: NodeId) {
         let mount = tree.path(id);
         if self.options.one_filesystem {
             self.info(
@@ -1283,7 +1683,7 @@ impl<B: Backend> App<B> {
     }
 
     /// Asks the backend for the tree rooted at `root`, to be shown at `cwd` with `selected`.
-    fn open_root(&mut self, root: PathBuf, cwd: PathBuf, selected: Option<PathBuf>) {
+    pub(crate) fn open_root(&mut self, root: PathBuf, cwd: PathBuf, selected: Option<PathBuf>) {
         self.info(
             format!("opening {}…", crate::dashboard::tilde(&root)),
             MessageLevel::Info,
@@ -1297,7 +1697,7 @@ impl<B: Backend> App<B> {
         self.backend.open_root(root);
     }
 
-    fn go_up(&mut self) {
+    pub(crate) fn go_up(&mut self) {
         if self.lens.is_flat() {
             return;
         }
@@ -1321,7 +1721,7 @@ impl<B: Backend> App<B> {
         self.select_node(child);
     }
 
-    fn toggle_mark(&mut self) {
+    pub(crate) fn toggle_mark(&mut self) {
         let Some(id) = self.selected() else {
             return;
         };
@@ -1352,12 +1752,12 @@ impl<B: Backend> App<B> {
             .fold(0, u64::saturating_add)
     }
 
-    fn request_plan(&mut self, paths: Vec<PathBuf>, action: ActionOverride) {
-        self.safe_plan = None;
+    pub(crate) fn request_plan(&mut self, paths: Vec<PathBuf>, action: ActionOverride) {
+        self.safe_plan = false;
         self.request_plan_excluding(paths, action, BTreeSet::new());
     }
 
-    fn request_plan_excluding(
+    pub(crate) fn request_plan_excluding(
         &mut self,
         paths: Vec<PathBuf>,
         action: ActionOverride,
@@ -1379,16 +1779,17 @@ impl<B: Backend> App<B> {
             request_id,
             paths,
             action,
+            safe: None,
         });
     }
 
-    fn selected_path(&mut self) -> Option<PathBuf> {
+    pub(crate) fn selected_path(&mut self) -> Option<PathBuf> {
         let id = self.selected()?;
         let tree = self.tree.as_deref()?;
         (id != NodeId::ROOT).then(|| tree.path(id))
     }
 
-    fn request_plan_for_marked(&mut self) {
+    pub(crate) fn request_plan_for_marked(&mut self) {
         let paths = if self.marked.is_empty() {
             self.selected_path().into_iter().collect()
         } else {
@@ -1397,12 +1798,12 @@ impl<B: Backend> App<B> {
         self.request_plan(paths, ActionOverride::RuleDefault);
     }
 
-    fn request_delete_selected(&mut self) {
+    pub(crate) fn request_delete_selected(&mut self) {
         let paths = self.selected_path().into_iter().collect();
         self.request_plan(paths, ActionOverride::Force(ActionSpec::Delete));
     }
 
-    fn rescan_current(&mut self) {
+    pub(crate) fn rescan_current(&mut self) {
         let Some(tree) = self.tree.as_deref() else {
             return;
         };
@@ -1424,7 +1825,7 @@ impl<B: Backend> App<B> {
         }
     }
 
-    fn handle_modal_key(&mut self, key: &Key) -> Handled {
+    pub(crate) fn handle_modal_key(&mut self, key: &Key) -> Handled {
         let Some(modal) = self.modal.take() else {
             return Handled::Ignored;
         };
@@ -1446,6 +1847,8 @@ impl<B: Backend> App<B> {
                     (Some(Modal::Help { scroll }), Handled::Ignored)
                 }
             }
+            Modal::WindowPicker { cursor } => return self.handle_window_picker_key(key, cursor),
+            Modal::Menu(menu) => return self.handle_menu_key(key, menu),
             pending @ Modal::PlanPending { .. } => {
                 if close {
                     (None, Handled::Redraw)
@@ -1492,7 +1895,7 @@ impl<B: Backend> App<B> {
     }
 
     #[allow(clippy::too_many_arguments)] // the modal's state, taken apart and put back
-    fn handle_plan_preview_key(
+    pub(crate) fn handle_plan_preview_key(
         &mut self,
         key: &Key,
         plan: CleanPlan,
@@ -1513,7 +1916,7 @@ impl<B: Backend> App<B> {
                 self.start_execution(included(plan, &excluded), true);
                 return Handled::Redraw;
             }
-            (_, Some(ch @ ('i' | 'I'))) if self.safe_plan.is_some() => {
+            (_, Some(ch @ ('i' | 'I'))) if self.safe_plan => {
                 self.modal = Some(Modal::PlanPreview {
                     plan,
                     paths,
@@ -1579,7 +1982,7 @@ impl<B: Backend> App<B> {
         Handled::Redraw
     }
 
-    fn start_execution(&mut self, plan: CleanPlan, dry_run: bool) {
+    pub(crate) fn start_execution(&mut self, plan: CleanPlan, dry_run: bool) {
         if plan.actionable() == 0 {
             self.modal = None;
             self.info("plan has nothing to do", MessageLevel::Warning);
@@ -1590,8 +1993,8 @@ impl<B: Backend> App<B> {
         self.backend.execute_plan(plan, dry_run);
     }
 
-    fn after_modal_closed(&mut self) {
-        self.safe_plan = None;
+    pub(crate) fn after_modal_closed(&mut self) {
+        self.safe_plan = false;
         if let Some((tree, classes)) = self.pending_tree.take() {
             self.replace_tree(tree, classes);
         }
@@ -1600,8 +2003,8 @@ impl<B: Backend> App<B> {
         }
     }
 
-    fn request_visible_classifications(&mut self) {
-        if self.view != View::Browser || self.lens.is_flat() {
+    pub(crate) fn request_visible_classifications(&mut self) {
+        if self.view != View::Files || self.lens.is_flat() {
             return;
         }
         let listing = self.listing();
@@ -1622,20 +2025,6 @@ impl<B: Backend> App<B> {
     }
 }
 
-/// Windows `i`/`I` step through for the clean-safe idle time, from the rules' own
-/// thresholds down to anything not in use right now.
-const SAFE_AFTER_STEPS: &[Option<u64>] = &[
-    None,
-    Some(7 * 86_400),
-    Some(86_400),
-    Some(12 * 3_600),
-    Some(6 * 3_600),
-    Some(3 * 3_600),
-    Some(3_600),
-    Some(15 * 60),
-    Some(0),
-];
-
 /// How a clean-safe idle window reads (`≥ 12h`, `per rule`).
 #[must_use]
 pub fn safe_after_label(secs: Option<u64>) -> String {
@@ -1646,15 +2035,6 @@ pub fn safe_after_label(secs: Option<u64>) -> String {
     }
 }
 
-/// State of the clean-safe plan (see [`App::safe_plan`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafePlan {
-    /// Its review is open.
-    Open,
-    /// Its window changed: rebuilt from the next dashboard computed with it.
-    Waiting,
-}
-
 /// `plan` without the `excluded` items.
 fn included(mut plan: CleanPlan, excluded: &BTreeSet<PathBuf>) -> CleanPlan {
     plan.items.retain(|item| !excluded.contains(&item.path));
@@ -1663,11 +2043,11 @@ fn included(mut plan: CleanPlan, excluded: &BTreeSet<PathBuf>) -> CleanPlan {
 
 /// Normalized key: bmux reports letters lowercase with `shift`; this restores the character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Key {
-    code: KeyCode,
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
+pub struct Key {
+    pub code: KeyCode,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
 }
 
 impl From<KeyStroke> for Key {
@@ -1682,7 +2062,7 @@ impl From<KeyStroke> for Key {
 }
 
 impl Key {
-    const fn ch(&self) -> Option<char> {
+    pub const fn ch(&self) -> Option<char> {
         match self.code {
             KeyCode::Char(c) if self.shift && c.is_ascii_lowercase() => {
                 Some(c.to_ascii_uppercase())

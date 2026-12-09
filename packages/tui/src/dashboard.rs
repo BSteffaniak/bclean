@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use bclean_model::{DashboardSummary, VolumeSummary, kind_label};
+use bclean_model::{DashboardSummary, ItemStatus, VolumeSummary, kind_label};
 use bmux_tui::composition::TextBlock;
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::PaintCx;
@@ -16,52 +16,53 @@ use bmux_tui::style::{Color, Modifier, Style};
 use bmux_tui::text::{Line, Span, Text};
 use bmux_tui::text_width::{display_width, truncate_to_display_width};
 use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles};
-use bmux_tui_components::progress_bar::{
-    ProgressBarComponent, ProgressBarPolicy, ProgressBarStyles, ProgressBarValue,
-};
 use bmux_tui_components::sparkline::{SparklineComponent, SparklinePolicy, SparklineStyles};
 
 use crate::app::App;
 use crate::backend::Backend;
 use crate::format;
+use crate::hits::{Split, Target};
 use crate::render::{ACCENT, MUTED, SELECTED, row, styled, write};
-use crate::widgets::UsageGauge;
+use bmux_tui::hit::HitRole;
 
 /// Width at which panels sit side by side.
 const WIDE: u16 = 110;
-/// Composition colors: reclaimable, other indexed data, outside the index, free.
-const RECLAIMABLE: Color = Color::Yellow;
-const INDEXED: Color = Color::Blue;
+/// Status and composition colors.
+const SAFE_COLOR: Color = Color::Green;
+const RECENT_COLOR: Color = Color::Blue;
+const REVIEW_COLOR: Color = Color::Yellow;
+const INDEXED: Color = Color::White;
 const OUTSIDE: Color = Color::Magenta;
 const OTHER_VOLUMES: Color = Color::Cyan;
-const ACTIVE: Color = Color::Green;
 const FREE: Color = Color::BrightBlack;
-const SAFE: Style = Style::new().fg(Color::Green);
-const REVIEW: Style = Style::new().fg(Color::Yellow);
+const SAFE: Style = Style::new().fg(SAFE_COLOR);
+const IN_USE_STYLE: Style = Style::new().fg(Color::Red);
+const RECENT_STYLE: Style = Style::new().fg(RECENT_COLOR);
+const REVIEW: Style = Style::new().fg(REVIEW_COLOR);
 
 /// Dashboard panels that take focus, in tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DashPanel {
-    /// Reclaimable bytes by kind or category.
+    /// Largest reclaimable items.
     #[default]
-    Kinds,
-    /// Best cleanup candidates.
     Wins,
     /// Projects holding the most reclaimable data.
     Projects,
+    /// Reclaimable bytes by kind or category.
+    Kinds,
     /// Fastest-growing directories.
     Growth,
 }
 
 impl DashPanel {
     /// All focusable panels in tab order.
-    pub const ALL: [Self; 4] = [Self::Kinds, Self::Wins, Self::Projects, Self::Growth];
+    pub const ALL: [Self; 4] = [Self::Wins, Self::Projects, Self::Kinds, Self::Growth];
 
     const fn index(self) -> usize {
         match self {
-            Self::Kinds => 0,
-            Self::Wins => 1,
-            Self::Projects => 2,
+            Self::Wins => 0,
+            Self::Projects => 1,
+            Self::Kinds => 2,
             Self::Growth => 3,
         }
     }
@@ -211,23 +212,32 @@ fn render_wide<B: Backend>(
     disk_panel(summary, cx, take(&mut y, disk_height));
 
     let kinds_rows = u16::try_from(rows(summary, state, DashPanel::Kinds)).unwrap_or(0);
-    let middle = take(&mut y, kinds_rows.clamp(7, 10) + 2);
-    let (left, right) = split(middle, 42);
-    reclaim_panel(summary, cx, left);
-    kinds_panel(summary, state, cx, right);
+    let middle = take(&mut y, kinds_rows.clamp(RECLAIM_ROWS, 10) + 2);
+    let (left, right) = split(middle, 50);
+    reclaim_panel(app, summary, cx, left);
+    kinds_panel(app, summary, state, cx, right);
 
     let remaining = body.bottom().saturating_sub(y);
-    let bottom_height = if remaining >= 18 { 7 } else { 0 };
+    let bottom_height = if remaining >= 20 { 6 } else { 0 };
     let lists = take(&mut y, remaining - bottom_height);
-    let (left, right) = split(lists, lists.width * 3 / 5);
-    wins_panel(app, summary, state, cx, left);
+    let left_width = crate::render::percent_of(lists.width, app.splits.overview);
+    let (left, right) = split(lists, left_width);
+    items_panel(app, summary, state, cx, left);
     projects_panel(app, summary, state, cx, right);
+    let mut divider = Rect::new(right.x, lists.y, 1, lists.height);
     if bottom_height > 0 {
         let bottom = take(&mut y, bottom_height);
-        let (left, right) = split(bottom, bottom.width * 9 / 20);
-        growth_panel(summary, state, cx, left);
+        let (left, right) = split(bottom, left_width);
+        growth_panel(app, summary, state, cx, left);
         activity_panel(summary, cx, right);
+        divider.height += bottom.height;
     }
+    app.hit(
+        cx,
+        divider,
+        Target::Split(Split::Overview, lists),
+        HitRole::ResizeHandle,
+    );
 }
 
 fn render_narrow<B: Backend>(
@@ -242,12 +252,12 @@ fn render_narrow<B: Backend>(
     let kinds_rows = u16::try_from(rows(summary, state, DashPanel::Kinds)).unwrap_or(0);
     let plan: [(u16, u8); 7] = [
         (disk_height, 0),
-        (9, 1),
-        (kinds_rows.clamp(3, 6) + 2, 2),
-        (8, 3),
+        (RECLAIM_ROWS + 2, 1),
+        (10, 2),
+        (kinds_rows.clamp(3, 6) + 2, 3),
         (7, 4),
         (6, 5),
-        (6, 6),
+        (5, 6),
     ];
     let mut y = body.y;
     for (height, panel) in plan {
@@ -259,11 +269,11 @@ fn render_narrow<B: Backend>(
         y += area.height;
         match panel {
             0 => disk_panel(summary, cx, area),
-            1 => reclaim_panel(summary, cx, area),
-            2 => kinds_panel(summary, state, cx, area),
-            3 => wins_panel(app, summary, state, cx, area),
+            1 => reclaim_panel(app, summary, cx, area),
+            2 => items_panel(app, summary, state, cx, area),
+            3 => kinds_panel(app, summary, state, cx, area),
             4 => projects_panel(app, summary, state, cx, area),
-            5 => growth_panel(summary, state, cx, area),
+            5 => growth_panel(app, summary, state, cx, area),
             _ => activity_panel(summary, cx, area),
         }
     }
@@ -287,7 +297,7 @@ const fn split(area: Rect, left_width: u16) -> (Rect, Rect) {
 }
 
 /// Draws a bordered panel and returns its inner area.
-fn panel(cx: &mut PaintCx<'_, '_>, area: Rect, title: &str, focused: bool) -> Rect {
+pub(crate) fn panel(cx: &mut PaintCx<'_, '_>, area: Rect, title: &str, focused: bool) -> Rect {
     if area.width < 4 || area.height < 3 {
         return Rect::new(area.x, area.y, 0, 0);
     }
@@ -329,18 +339,40 @@ fn ago(at: i64, now: i64) -> String {
     format::age(u64::try_from(now - at).unwrap_or(0))
 }
 
+/// How an item status reads and looks.
+const fn status_style(status: ItemStatus) -> Style {
+    match status {
+        ItemStatus::Safe => SAFE,
+        ItemStatus::InUse => IN_USE_STYLE,
+        ItemStatus::Recent => RECENT_STYLE,
+        ItemStatus::Review => REVIEW,
+    }
+}
+
 // ----- panels -------------------------------------------------------------------------------
 
-fn disk_panel(summary: &DashboardSummary, cx: &mut PaintCx<'_, '_>, area: Rect) {
-    let freshness = summary
+/// How current the index is: the least recently updated root's last scan or refresh.
+fn index_freshness(summary: &DashboardSummary) -> String {
+    let updated = summary
         .roots
         .iter()
-        .filter_map(|r| r.scanned_at)
-        .min()
-        .map_or_else(String::new, |at| {
-            format!(" · index {} ago", ago(at, summary.generated_at))
-        });
-    let inner = panel(cx, area, &format!("Disk{freshness}"), false);
+        .filter_map(|r| r.refreshed_at.max(r.scanned_at))
+        .min();
+    let scanning = summary.roots.iter().any(|r| r.scanning);
+    match (scanning, updated) {
+        (true, _) => " · scanning…".to_owned(),
+        (false, Some(at)) => format!(" · updated {} ago", ago(at, summary.generated_at)),
+        (false, None) => String::new(),
+    }
+}
+
+fn disk_panel(summary: &DashboardSummary, cx: &mut PaintCx<'_, '_>, area: Rect) {
+    let inner = panel(
+        cx,
+        area,
+        &format!("Disk{}", index_freshness(summary)),
+        false,
+    );
     if summary.volumes.is_empty() {
         line_at(cx, inner, 0, &styled("no volume data", MUTED));
         return;
@@ -356,72 +388,48 @@ fn volume_rows(volume: &VolumeSummary, cx: &mut PaintCx<'_, '_>, inner: Rect, y:
         return;
     }
     let stats = &volume.stats;
-    // A volume sharing its disk (APFS): its own usage first, then the disk's.
-    let label = if volume.other_volumes() > 0 {
-        format!(
-            "{}  {} · disk {} / {}",
-            stats.mount_point,
-            format::size(volume.volume_used()),
-            format::size(stats.used()),
-            format::size(stats.total)
-        )
-    } else {
-        format!(
-            "{}  {} / {}",
-            stats.mount_point,
-            format::size(stats.used()),
-            format::size(stats.total)
-        )
-    };
-    let label_width = u16::try_from(display_width(&label) + 2)
-        .unwrap_or(u16::MAX)
-        .min(inner.width / 2);
-    line_at(
-        cx,
-        inner,
-        y,
-        &styled(
-            truncate_to_display_width(&label, usize::from(label_width)),
+    let used = stats.used();
+    #[allow(clippy::cast_precision_loss)] // a percentage
+    let percent = used as f64 * 100.0 / stats.total.max(1) as f64;
+    let mut label = vec![
+        Span::styled(
+            stats.mount_point.clone(),
             Style::new().add_modifier(Modifier::BOLD),
         ),
-    );
-    let extra = format!(
-        "  avail {}{}",
-        format::size(stats.available),
-        stats
-            .purgeable
-            .map(|p| format!(" · purgeable {}", format::size(p)))
-            .unwrap_or_default()
-    );
-    let extra_width = u16::try_from(display_width(&extra)).unwrap_or(0);
-    let gauge_width = inner
-        .width
-        .saturating_sub(label_width + extra_width)
-        .max(10);
-    let gauge = UsageGauge::new(stats.used(), stats.total);
-    gauge.paint(
-        &format!("{:.0}%", gauge.fraction() * 100.0),
-        Rect::new(inner.x + label_width, inner.y + y, gauge_width, 1),
-        cx,
-    );
-    let ex = inner.x + label_width + gauge_width;
-    write(
-        cx,
-        Rect::new(ex, inner.y + y, inner.right().saturating_sub(ex), 1),
-        &styled(extra, MUTED),
-    );
+        Span::raw(format!(
+            "  {} of {} used ({percent:.0}%)",
+            format::size(used),
+            format::size(stats.total)
+        )),
+        Span::styled(
+            format!("  ·  {} free", format::size(stats.available)),
+            if percent >= 90.0 {
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            },
+        ),
+    ];
+    if let Some(purgeable) = stats.purgeable.filter(|p| *p > 0) {
+        label.push(Span::styled(
+            format!(" (+{} purgeable)", format::size(purgeable)),
+            MUTED,
+        ));
+    }
+    line_at(cx, inner, y, &Line::from_spans(label));
 
-    // Composition: reclaimable | other indexed | outside the index | other volumes | free.
+    // Composition of the whole capacity, in the terms of the Reclaimable panel.
     let segments: Vec<(u64, Color, &str)> = [
-        (volume.idle_reclaimable(), RECLAIMABLE, "reclaimable"),
-        (volume.active_on_volume(), ACTIVE, "active builds"),
-        (volume.indexed_kept(), INDEXED, "rest of index"),
-        (volume.outside_index(), OUTSIDE, "outside index"),
-        (volume.other_volumes(), OTHER_VOLUMES, "other volumes"),
+        (volume.safe_on_volume(), SAFE_COLOR, "safe"),
+        (volume.active_on_volume(), RECENT_COLOR, "in use/recent"),
+        (volume.review_on_volume(), REVIEW_COLOR, "review"),
+        (volume.indexed_kept(), INDEXED, "other files"),
+        (volume.outside_index(), OUTSIDE, "unindexed"),
+        (volume.other_volumes(), OTHER_VOLUMES, "other APFS volumes"),
         (stats.available, FREE, "free"),
     ]
     .into_iter()
-    .filter(|&(bytes, _, name)| bytes > 0 || !matches!(name, "other volumes" | "active builds"))
+    .filter(|&(bytes, _, _)| bytes > 0)
     .collect();
     if y + 1 < inner.height {
         stacked_bar(&segments, cx, row(inner, y + 1));
@@ -429,12 +437,40 @@ fn volume_rows(volume: &VolumeSummary, cx: &mut PaintCx<'_, '_>, inner: Rect, y:
     let mut legend = Vec::new();
     for (bytes, color, name) in segments {
         legend.push(Span::styled("■ ", Style::new().fg(color)));
-        legend.push(Span::raw(format!("{name} {}   ", format::size(bytes))));
+        legend.push(Span::raw(format!("{name} {}  ", format::size(bytes))));
     }
     line_at(cx, inner, y + 2, &Line::from_spans(legend));
 
     if y + 3 < inner.height {
         trend_row(volume, cx, row(inner, y + 3));
+    }
+}
+
+/// The growth forecast after a volume's label.
+fn forecast(volume: &VolumeSummary) -> Vec<Span> {
+    match (volume.growth_per_day, volume.full_in_secs) {
+        (Some(rate), Some(full)) if rate > 0 => vec![
+            Span::styled(
+                format!("  +{}/day", format::size(rate.unsigned_abs())),
+                MUTED,
+            ),
+            Span::styled(
+                format!(", full in ~{}", format::age(full)),
+                if full < 7 * 86_400 {
+                    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else if full < 30 * 86_400 {
+                    REVIEW
+                } else {
+                    MUTED
+                },
+            ),
+        ],
+        (Some(rate), _) if rate < 0 => vec![Span::styled(
+            format!("  −{}/day (shrinking)", format::size(rate.unsigned_abs())),
+            SAFE,
+        )],
+        (Some(_), _) => vec![Span::styled("  steady", MUTED)],
+        (None, _) => vec![Span::styled("  collecting history for a forecast", MUTED)],
     }
 }
 
@@ -463,12 +499,11 @@ fn stacked_bar(segments: &[(u64, Color, &str)], cx: &mut PaintCx<'_, '_>, area: 
 }
 
 fn trend_row(volume: &VolumeSummary, cx: &mut PaintCx<'_, '_>, area: Rect) {
-    let span = if volume.trend_span_secs == 0 {
-        "now".to_owned()
+    let label = if volume.trend_span_secs == 0 {
+        "used, history starts now ".to_owned()
     } else {
-        format::age(volume.trend_span_secs)
+        format!("used, last {} ", format::age(volume.trend_span_secs))
     };
-    let label = format!("{span:>4} ");
     let label_width = u16::try_from(display_width(&label)).unwrap_or(5);
     write(
         cx,
@@ -477,7 +512,7 @@ fn trend_row(volume: &VolumeSummary, cx: &mut PaintCx<'_, '_>, area: Rect) {
     );
     let spark_width = u16::try_from(volume.trend.len())
         .unwrap_or(60)
-        .min(area.width.saturating_sub(label_width + 30))
+        .min(area.width.saturating_sub(label_width + 32))
         .max(8);
     // Relative to the window's minimum, so changes are visible on a mostly full disk.
     let min = volume.trend.iter().copied().min().unwrap_or(0);
@@ -493,136 +528,128 @@ fn trend_row(volume: &VolumeSummary, cx: &mut PaintCx<'_, '_>, area: Rect) {
             .styles(styles),
         Rect::new(area.x + label_width, area.y, spark_width, 1),
     );
-    let forecast = match (volume.growth_per_day, volume.full_in_secs) {
-        (Some(rate), Some(full)) if rate > 0 => vec![
-            Span::raw(format!("  +{}/day", format::size(rate.unsigned_abs()))),
-            Span::styled(
-                format!(" → full in ~{}", format::age(full)),
-                if full < 7 * 86_400 {
-                    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
-                } else if full < 30 * 86_400 {
-                    REVIEW
-                } else {
-                    MUTED
-                },
-            ),
-        ],
-        (Some(rate), _) if rate < 0 => vec![Span::styled(
-            format!("  −{}/day (shrinking)", format::size(rate.unsigned_abs())),
-            SAFE,
-        )],
-        (Some(_), _) => vec![Span::styled("  steady", MUTED)],
-        (None, _) => vec![Span::styled("  collecting history for a forecast", MUTED)],
-    };
     let x = area.x + label_width + spark_width;
     write(
         cx,
         Rect::new(x, area.y, area.right().saturating_sub(x), 1),
-        &Line::from_spans(forecast),
+        &Line::from_spans(forecast(volume)),
     );
 }
 
-/// The clean-safe idle window in a few columns (`per rule`, `≥ 12h`, `any idle`).
-fn safe_after_short(secs: Option<u64>) -> String {
-    match secs {
-        None => "per rule".to_owned(),
-        Some(0) => "any idle".to_owned(),
-        Some(secs) => format!("≥ {}", format::age(secs)),
-    }
-}
+/// Rows the reclaimable panel needs.
+const RECLAIM_ROWS: u16 = 8;
 
-fn reclaim_panel(summary: &DashboardSummary, cx: &mut PaintCx<'_, '_>, area: Rect) {
+/// What "clean safe" takes, at which idle window, and why the rest is not safe.
+fn reclaim_panel<B: Backend>(
+    app: &App<B>,
+    summary: &DashboardSummary,
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+) {
     let r = &summary.reclaimable;
-    let inner = panel(cx, area, "Reclaimable", false);
-    line_at(
-        cx,
-        inner,
-        0,
-        &Line::from_spans(vec![
-            Span::styled(
-                format::size(r.total),
-                Style::new().fg(RECLAIMABLE).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!(" in {} items", format::count(r.items)), MUTED),
-        ]),
+    let inner = panel(cx, area, "Safe to clean", false);
+    // The window just chosen may not be the one this summary was computed for yet; its safe
+    // total is known either way.
+    let current = summary.safe_after_secs == app.safe_after;
+    let (safe, safe_items) = if current {
+        (Some(r.safe), r.safe_items)
+    } else {
+        r.windows
+            .iter()
+            .find(|w| w.safe_after_secs == app.safe_after)
+            .map_or((None, 0), |w| (Some(w.bytes), w.items))
+    };
+    let headline = safe.map_or_else(
+        || Line::from_spans(vec![Span::styled("…", SAFE)]),
+        |bytes| {
+            Line::from_spans(vec![
+                Span::styled(format::size(bytes), SAFE.add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(
+                        " in {} item{}",
+                        format::count(safe_items),
+                        if safe_items == 1 { "" } else { "s" }
+                    ),
+                    SAFE,
+                ),
+                Span::styled(if bytes > 0 { "   c review" } else { "" }, MUTED),
+            ])
+        },
     );
+    line_at(cx, inner, 0, &headline);
+    if inner.height > 1 {
+        app.hit(cx, row(inner, 0), Target::char('c'), HitRole::Action);
+        app.hit(cx, row(inner, 1), Target::IdleWindow, HitRole::Action);
+    }
     line_at(
         cx,
         inner,
         1,
         &Line::from_spans(vec![
-            Span::styled("safe now  ", SAFE),
+            Span::styled("idle ", MUTED),
             Span::styled(
-                format!("{:>9}", format::size(r.safe)),
-                SAFE.add_modifier(Modifier::BOLD),
+                crate::app::safe_after_label(app.safe_after),
+                Style::new()
+                    .fg(Color::BrightYellow)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(if r.safe > 0 { "  c clean" } else { "" }, MUTED),
             Span::styled(
-                format!("  {}", safe_after_short(summary.safe_after_secs)),
+                if current {
+                    "   i change"
+                } else {
+                    "   recomputing…"
+                },
                 MUTED,
             ),
         ]),
     );
+    let dim = |style: Style| if current { style } else { MUTED };
+    let breakdown = [
+        (r.in_use, "in use", "a process uses it", IN_USE_STYLE),
+        (r.recent, "used recently", "within the window", RECENT_STYLE),
+        (r.review(), "needs review", "not automatic", REVIEW),
+    ];
+    for (offset, (bytes, name, why, style)) in breakdown.into_iter().enumerate() {
+        let y = 3 + u16::try_from(offset).unwrap_or(0);
+        line_at(
+            cx,
+            inner,
+            y,
+            &Line::from_spans(vec![
+                Span::styled(format!("{name:<14}"), dim(style)),
+                Span::styled(format!("{:>10}", format::size(bytes)), dim(style)),
+                Span::styled(format!("  {why}"), MUTED),
+            ]),
+        );
+    }
     line_at(
         cx,
         inner,
-        2,
-        &Line::from_spans(vec![
-            Span::styled("review    ", REVIEW),
-            Span::styled(format!("{:>9}", format::size(r.review())), REVIEW),
-        ]),
-    );
-    line_at(
-        cx,
-        inner,
-        3,
-        &Line::from_spans(vec![
-            Span::styled("active    ", MUTED),
-            Span::styled(format!("{:>9}", format::size(r.active)), MUTED),
-            Span::styled("  build output of projects in use", MUTED),
-        ]),
-    );
-    let cell = |bytes: u64| {
-        if bytes == 0 {
-            format!("{:>11}", "—")
-        } else {
-            format!("{:>11}", format::size(bytes))
-        }
-    };
-    line_at(
-        cx,
-        inner,
-        4,
-        &styled(format!("{:10}{:>11}{:>11}", "", "stale", "fresh"), MUTED),
-    );
-    line_at(
-        cx,
-        inner,
-        5,
-        &Line::raw(format!(
-            "{:10}{}{}",
-            "ephemeral",
-            cell(r.ephemeral_stale),
-            cell(r.ephemeral_fresh)
-        )),
-    );
-    line_at(
-        cx,
-        inner,
-        6,
-        &Line::raw(format!(
-            "{:10}{}{}",
-            "durable",
-            cell(r.durable_stale),
-            cell(0)
-        )),
+        7,
+        &styled(
+            format!(
+                "{:<14}{:>10}  in {} items",
+                "reclaimable",
+                format::size(r.total),
+                format::count(r.items)
+            ),
+            MUTED,
+        ),
     );
 }
 
-/// Highlights the selected row of a focused panel.
-const fn row_style(focused: bool, selected: bool) -> Style {
+/// Highlights the selected row of a focused panel (and the row under the pointer).
+fn row_style<B: Backend>(
+    app: &App<B>,
+    panel: DashPanel,
+    index: usize,
+    focused: bool,
+    selected: bool,
+) -> Style {
     if focused && selected {
         SELECTED
+    } else if app.hovered(&Target::DashRow(panel, index)) {
+        Style::new().bg(Color::Indexed(237))
     } else {
         Style::new()
     }
@@ -637,23 +664,23 @@ const fn scroll(selected: usize, visible: usize) -> usize {
     }
 }
 
-/// Paints a size bar like the browser's.
-fn size_bar(value: u64, max: u64, cx: &mut PaintCx<'_, '_>, area: Rect, color: Color) {
-    let styles = ProgressBarStyles {
-        filled: Style::new().fg(color),
-        empty: Style::new().fg(Color::BrightBlack),
-        complete: Style::new().fg(color),
-        ..ProgressBarStyles::default()
-    };
-    cx.paint_component(
-        &ProgressBarComponent::new("dash-bar", ProgressBarValue::ratio(value, max.max(1)))
-            .policy(ProgressBarPolicy::bare().symbols("█", " ", "▌"))
-            .styles(styles),
-        area,
-    );
+/// A bar of `bytes` out of `max` with its `safe` part first, in green.
+fn split_bar(bytes: u64, safe: u64, max: u64, cx: &mut PaintCx<'_, '_>, area: Rect, style: Style) {
+    let width = u64::from(area.width);
+    let max = max.max(1);
+    let cells = |b: u64| usize::try_from((b * width).div_ceil(max)).unwrap_or(0);
+    let total = cells(bytes).max(usize::from(bytes > 0));
+    let safe_cells = cells(safe.min(bytes)).min(total);
+    let spans = vec![
+        Span::styled("█".repeat(safe_cells), style.fg(SAFE_COLOR)),
+        Span::styled("█".repeat(total - safe_cells), style.fg(REVIEW_COLOR)),
+    ];
+    cx.fill(crate::render::rect_local(area), " ", style);
+    write(cx, area, &Line::from_spans(spans));
 }
 
-fn kinds_panel(
+fn kinds_panel<B: Backend>(
+    app: &App<B>,
     summary: &DashboardSummary,
     state: &DashState,
     cx: &mut PaintCx<'_, '_>,
@@ -661,15 +688,15 @@ fn kinds_panel(
 ) {
     let focused = state.focus == DashPanel::Kinds;
     let title = match state.group {
-        DashGroup::Kind => "By kind (v: by ecosystem)",
-        DashGroup::Category => "By ecosystem (v: by kind)",
+        DashGroup::Kind => "By kind · green is safe (v: by ecosystem)",
+        DashGroup::Category => "By ecosystem · green is safe (v: by kind)",
     };
     let inner = panel(cx, area, title, focused);
-    let rows: Vec<(String, u64, u64, u64)> = match state.group {
+    let rows: Vec<(String, u64, u64)> = match state.group {
         DashGroup::Kind => summary
             .by_kind
             .iter()
-            .map(|b| (kind_label(b.kind).to_owned(), b.bytes, b.items, b.safe))
+            .map(|b| (kind_label(b.kind).to_owned(), b.bytes, b.safe))
             .collect(),
         DashGroup::Category => summary
             .by_category
@@ -680,7 +707,6 @@ fn kinds_panel(
                         .clone()
                         .unwrap_or_else(|| "uncategorized".to_owned()),
                     b.bytes,
-                    b.items,
                     b.safe,
                 )
             })
@@ -695,9 +721,9 @@ fn kinds_panel(
     let selected = state.selected(DashPanel::Kinds);
     let first = scroll(selected, visible);
     let label_width = 17u16.min(inner.width / 3);
-    let numbers = 24u16;
+    let numbers = 27u16;
     let bar_width = inner.width.saturating_sub(label_width + numbers + 1);
-    for (offset, (index, (label, bytes, items, safe))) in rows
+    for (offset, (index, (label, bytes, safe))) in rows
         .iter()
         .enumerate()
         .skip(first)
@@ -706,44 +732,55 @@ fn kinds_panel(
     {
         let y = u16::try_from(offset).unwrap_or(u16::MAX);
         let line_area = row(inner, y);
-        let style = row_style(focused, index == selected);
+        let style = row_style(app, DashPanel::Kinds, index, focused, index == selected);
         cx.fill(crate::render::rect_local(line_area), " ", style);
+        app.hit(
+            cx,
+            line_area,
+            Target::DashRow(DashPanel::Kinds, index),
+            HitRole::ListItem,
+        );
         write(
             cx,
             Rect::new(line_area.x, line_area.y, label_width, 1),
-            &styled(pad(label, usize::from(label_width)), style),
+            &styled(pad(label, usize::from(label_width) - 1), style),
         );
         if bar_width >= 4 {
-            size_bar(
+            split_bar(
                 *bytes,
+                *safe,
                 max,
                 cx,
                 Rect::new(line_area.x + label_width, line_area.y, bar_width, 1),
-                if *safe == *bytes {
-                    Color::Green
-                } else {
-                    RECLAIMABLE
-                },
+                style,
             );
         }
         let x = line_area.x + label_width + bar_width + 1;
         write(
             cx,
             Rect::new(x, line_area.y, line_area.right().saturating_sub(x), 1),
-            &styled(
-                format!(
-                    "{:>9} {:>6} item{}",
-                    format::size(*bytes),
-                    format::count(*items),
-                    if *items == 1 { "" } else { "s" }
-                ),
-                style,
-            ),
+            &Line::from_spans(vec![
+                Span::styled(format!("{:>10}", format::size(*bytes)), style),
+                if *safe > 0 {
+                    Span::styled(
+                        format!("  safe {:>9}", format::size(*safe)),
+                        if focused && index == selected {
+                            style
+                        } else {
+                            SAFE
+                        },
+                    )
+                } else {
+                    Span::styled(format!("  {:>14}", "—"), style.patch(MUTED))
+                },
+            ]),
         );
     }
 }
 
-fn wins_panel<B: Backend>(
+/// The largest reclaimable items and where each stands; the selected one's note (what uses
+/// it, why it needs review) on the last row.
+fn items_panel<B: Backend>(
     app: &App<B>,
     summary: &DashboardSummary,
     state: &DashState,
@@ -751,13 +788,18 @@ fn wins_panel<B: Backend>(
     area: Rect,
 ) {
     let focused = state.focus == DashPanel::Wins;
-    let inner = panel(cx, area, "Top candidates · by score (✓ safe)", focused);
+    let inner = panel(cx, area, "Largest items", focused);
     if summary.top_items.is_empty() {
-        line_at(cx, inner, 0, &styled("no cleanup candidates", MUTED));
+        line_at(cx, inner, 0, &styled("nothing reclaimable found", MUTED));
         return;
     }
-    let visible = usize::from(inner.height);
     let selected = state.selected(DashPanel::Wins);
+    let note = summary
+        .top_items
+        .get(selected)
+        .and_then(|i| i.note.as_ref())
+        .filter(|_| focused && inner.height > 3);
+    let visible = usize::from(inner.height) - usize::from(note.is_some());
     let first = scroll(selected, visible);
     let width = usize::from(inner.width);
     for (offset, (index, item)) in summary
@@ -769,7 +811,14 @@ fn wins_panel<B: Backend>(
         .enumerate()
     {
         let y = u16::try_from(offset).unwrap_or(u16::MAX);
-        let style = row_style(focused, index == selected);
+        let is_selected = focused && index == selected;
+        let style = row_style(app, DashPanel::Wins, index, focused, index == selected);
+        app.hit(
+            cx,
+            row(inner, y),
+            Target::DashRow(DashPanel::Wins, index),
+            HitRole::ListItem,
+        );
         let mark = if app.marked.contains(&item.path) {
             Span::styled("● ", style.fg(Color::Yellow))
         } else {
@@ -779,19 +828,18 @@ fn wins_panel<B: Backend>(
             .category
             .clone()
             .unwrap_or_else(|| kind_label(item.kind).to_owned());
-        // Build output of a project in use: its own age says nothing about the project's.
-        let idle = if item.active {
-            "active".to_owned()
-        } else {
-            item.idle_secs
-                .map_or_else(String::new, |s| format!("idle {}", format::age(s)))
+        let idle = match item.status {
+            ItemStatus::InUse => String::new(),
+            _ => item
+                .idle_secs
+                .map_or_else(String::new, |s| format!("idle {}", format::age(s))),
         };
-        let right = format!(
-            " {tag:>10} {idle:>10} {}",
-            if item.safe { "✓" } else { " " }
-        );
         let size = format!("{:>9}  ", format::size(item.size));
-        let path_width = width.saturating_sub(2 + display_width(&size) + display_width(&right));
+        let status = format!("{:<8}", item.status.label());
+        let right = format!(" {tag:>9} {idle:>9}");
+        let path_width = width.saturating_sub(
+            2 + display_width(&size) + display_width(&status) + display_width(&right),
+        );
         let path = format::truncate_left(&tilde(&item.path), path_width);
         cx.fill(crate::render::rect_local(row(inner, y)), " ", style);
         line_at(
@@ -801,18 +849,67 @@ fn wins_panel<B: Backend>(
             &Line::from_spans(vec![
                 mark,
                 Span::styled(size, style.add_modifier(Modifier::BOLD)),
-                Span::styled(pad(&path, path_width), style),
                 Span::styled(
-                    right,
-                    if focused && index == selected {
+                    status,
+                    if is_selected {
                         style
                     } else {
-                        MUTED
+                        status_style(item.status)
                     },
                 ),
+                Span::styled(pad(&path, path_width), style),
+                Span::styled(right, if is_selected { style } else { MUTED }),
             ]),
         );
     }
+    if let Some(note) = note {
+        let y = inner.height - 1;
+        let text = format!("↳ {}: {note}", summary.top_items[selected].status.label());
+        line_at(
+            cx,
+            inner,
+            y,
+            &styled(
+                truncate_to_display_width(&text, width),
+                status_style(summary.top_items[selected].status),
+            ),
+        );
+    }
+}
+
+/// Short names for project directories: the directory name, and for names shared by
+/// several (worktrees of one repository), the nearest ancestor that tells it apart
+/// (`api · lob-fix`).
+#[must_use]
+pub fn project_labels(paths: &[&Path]) -> Vec<String> {
+    let parts: Vec<Vec<String>> = paths
+        .iter()
+        .map(|p| {
+            p.components()
+                .rev()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
+        .collect();
+    let name = |i: usize| parts[i].first().cloned().unwrap_or_default();
+    (0..paths.len())
+        .map(|i| {
+            let same: Vec<usize> = (0..paths.len())
+                .filter(|&j| j != i && name(j) == name(i))
+                .collect();
+            if same.is_empty() {
+                return name(i);
+            }
+            let unique_at = (1..parts[i].len()).find(|&depth| {
+                same.iter()
+                    .all(|&j| parts[j].get(depth) != parts[i].get(depth))
+            });
+            unique_at.map_or_else(
+                || paths[i].display().to_string(),
+                |depth| format!("{} · {}", name(i), parts[i][depth]),
+            )
+        })
+        .collect()
 }
 
 fn projects_panel<B: Backend>(
@@ -833,6 +930,8 @@ fn projects_panel<B: Backend>(
         );
         return;
     }
+    let paths: Vec<&Path> = summary.projects.iter().map(|p| p.path.as_path()).collect();
+    let labels = project_labels(&paths);
     let visible = usize::from(inner.height);
     let selected = state.selected(DashPanel::Projects);
     let first = scroll(selected, visible);
@@ -846,21 +945,30 @@ fn projects_panel<B: Backend>(
         .enumerate()
     {
         let y = u16::try_from(offset).unwrap_or(u16::MAX);
-        let style = row_style(focused, index == selected);
+        let is_selected = focused && index == selected;
+        let style = row_style(app, DashPanel::Projects, index, focused, index == selected);
+        app.hit(
+            cx,
+            row(inner, y),
+            Target::DashRow(DashPanel::Projects, index),
+            HitRole::ListItem,
+        );
         let all_marked = project.paths.iter().all(|p| app.marked.contains(p));
         let mark = if all_marked && !project.paths.is_empty() {
             Span::styled("● ", style.fg(Color::Yellow))
         } else {
             Span::styled("  ", style)
         };
-        let name = project.path.file_name().map_or_else(
-            || tilde(&project.path),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let size = format!("{:>9}  ", format::size(project.bytes));
-        let entries = project.entries.join(", ");
-        let name_width = 18.min(width / 3);
-        let rest = width.saturating_sub(2 + display_width(&size) + name_width + 1);
+        let size = format!(" {:>9}", format::size(project.bytes));
+        let safe = if project.safe > 0 {
+            format!("  safe {:>9}  ", format::size(project.safe))
+        } else {
+            "  ".to_owned()
+        };
+        let name_width = 24.min(width / 3);
+        let rest =
+            width.saturating_sub(2 + name_width + display_width(&size) + display_width(&safe));
+        let label = &labels[index];
         cx.fill(crate::render::rect_local(row(inner, y)), " ", style);
         line_at(
             cx,
@@ -868,22 +976,20 @@ fn projects_panel<B: Backend>(
             y,
             &Line::from_spans(vec![
                 mark,
-                Span::styled(pad(&name, name_width), style.add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" {size}"), style),
+                Span::styled(pad(label, name_width), style.add_modifier(Modifier::BOLD)),
+                Span::styled(size, style),
+                Span::styled(safe, if is_selected { style } else { SAFE }),
                 Span::styled(
-                    truncate_to_display_width(&entries, rest),
-                    if focused && index == selected {
-                        style
-                    } else {
-                        MUTED
-                    },
+                    truncate_to_display_width(&project.entries.join(", "), rest),
+                    if is_selected { style } else { MUTED },
                 ),
             ]),
         );
     }
 }
 
-fn growth_panel(
+fn growth_panel<B: Backend>(
+    app: &App<B>,
     summary: &DashboardSummary,
     state: &DashState,
     cx: &mut PaintCx<'_, '_>,
@@ -913,7 +1019,13 @@ fn growth_panel(
         .enumerate()
     {
         let y = u16::try_from(offset).unwrap_or(u16::MAX);
-        let style = row_style(focused, index == selected);
+        let style = row_style(app, DashPanel::Growth, index, focused, index == selected);
+        app.hit(
+            cx,
+            row(inner, y),
+            Target::DashRow(DashPanel::Growth, index),
+            HitRole::ListItem,
+        );
         let delta = format!("+{:>9}  ", format::size(item.delta().unsigned_abs()));
         let path_width = width.saturating_sub(display_width(&delta));
         cx.fill(crate::render::rect_local(row(inner, y)), " ", style);
@@ -941,7 +1053,7 @@ fn activity_panel(summary: &DashboardSummary, cx: &mut PaintCx<'_, '_>, area: Re
     let inner = panel(cx, area, "Activity", false);
     let now = summary.generated_at;
     let freed = if a.actions_week == 0 {
-        Line::from_spans(vec![Span::styled("nothing cleaned this week", MUTED)])
+        styled("nothing cleaned this week", MUTED)
     } else {
         Line::from_spans(vec![
             Span::raw("freed "),
@@ -992,25 +1104,6 @@ fn activity_panel(summary: &DashboardSummary, cx: &mut PaintCx<'_, '_>, area: Re
         (None, n) => styled(format!("{n} alerts"), REVIEW),
     };
     line_at(cx, inner, 2, &alerts);
-    let watching = if a.watchers.is_empty() {
-        "not watching".to_owned()
-    } else {
-        format!("watching ({})", a.watchers.join(", ").to_lowercase())
-    };
-    line_at(
-        cx,
-        inner,
-        3,
-        &styled(
-            format!(
-                "{watching} · {} rescan{} · {} refreshes",
-                a.full_scans,
-                if a.full_scans == 1 { "" } else { "s" },
-                format::count(a.refreshes)
-            ),
-            MUTED,
-        ),
-    );
 }
 
 #[cfg(test)]
@@ -1019,17 +1112,31 @@ mod tests {
 
     #[test]
     fn panels_cycle_and_selection_clamps() {
-        assert_eq!(DashPanel::Kinds.cycle(false), DashPanel::Wins);
-        assert_eq!(DashPanel::Kinds.cycle(true), DashPanel::Growth);
+        assert_eq!(DashPanel::Wins.cycle(false), DashPanel::Projects);
+        assert_eq!(DashPanel::Wins.cycle(true), DashPanel::Growth);
         let mut state = DashState::default();
         state.move_by(5, 3);
-        assert_eq!(state.selected(DashPanel::Kinds), 2);
+        assert_eq!(state.selected(DashPanel::Wins), 2);
         state.move_by(-10, 3);
-        assert_eq!(state.selected(DashPanel::Kinds), 0);
+        assert_eq!(state.selected(DashPanel::Wins), 0);
         state.jump(true, 4);
-        assert_eq!(state.selected(DashPanel::Kinds), 3);
+        assert_eq!(state.selected(DashPanel::Wins), 3);
         state.clamp(&DashboardSummary::default());
-        assert_eq!(state.selected(DashPanel::Kinds), 0);
+        assert_eq!(state.selected(DashPanel::Wins), 0);
+    }
+
+    #[test]
+    fn project_labels_tell_worktrees_apart() {
+        let paths = [
+            Path::new("/w/repo/.claude/worktrees/lob-fix/api"),
+            Path::new("/w/repo/.claude/worktrees/st-ri/api"),
+            Path::new("/w/repo/api"),
+            Path::new("/w/bcode"),
+        ];
+        assert_eq!(
+            project_labels(&paths),
+            ["api · lob-fix", "api · st-ri", "api · repo", "bcode"]
+        );
     }
 
     #[test]

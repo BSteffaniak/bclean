@@ -30,14 +30,34 @@ struct Plans {
     cancel: Option<CancelToken>,
 }
 
-/// Minimum time between dashboard summaries pushed to the UI.
+/// Minimum time between dashboard summaries recomputed for background changes.
 const DASHBOARD_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Runs `fetch` whenever `notify` fires, at most once per [`DASHBOARD_INTERVAL`]; nudges that
-/// arrive meanwhile are coalesced into one more fetch. Stops once the UI is gone.
+/// What asks the dashboard refresher for a new summary.
+#[derive(Debug, Default)]
+struct DashboardNudge {
+    /// The index changed: refetch, at most once per [`DASHBOARD_INTERVAL`].
+    changed: tokio::sync::Notify,
+    /// The user asked (a new idle window): refetch right away.
+    now: tokio::sync::Notify,
+}
+
+impl DashboardNudge {
+    fn changed(&self) {
+        self.changed.notify_one();
+    }
+
+    fn now(&self) {
+        self.now.notify_one();
+    }
+}
+
+/// Runs `fetch` whenever `nudge` asks: right away for [`DashboardNudge::now`], at most once
+/// per [`DASHBOARD_INTERVAL`] for [`DashboardNudge::changed`] (nudges meanwhile are coalesced
+/// into one more fetch). Stops once the UI is gone.
 fn spawn_dashboard_refresher<F, Fut>(
     handle: &Handle,
-    notify: Arc<tokio::sync::Notify>,
+    nudge: Arc<DashboardNudge>,
     sink: EventSink,
     fetch: F,
 ) where
@@ -45,13 +65,24 @@ fn spawn_dashboard_refresher<F, Fut>(
     Fut: Future<Output = ()> + Send,
 {
     handle.spawn(async move {
+        let mut urgent = false;
         loop {
-            notify.notified().await;
+            if !urgent {
+                tokio::select! {
+                    () = nudge.changed.notified() => {}
+                    () = nudge.now.notified() => {}
+                }
+            }
             if sink.is_closed() {
                 break;
             }
             fetch().await;
-            tokio::time::sleep(DASHBOARD_INTERVAL).await;
+            // A summary computed for an idle window the user already left is useless: a new
+            // request cuts the pause short.
+            urgent = tokio::select! {
+                () = tokio::time::sleep(DASHBOARD_INTERVAL) => false,
+                () = nudge.now.notified() => true,
+            };
         }
     });
 }
@@ -201,7 +232,7 @@ pub struct LocalBackend {
     root: Arc<Mutex<PathBuf>>,
     sink: Option<EventSink>,
     plans: Arc<Mutex<Plans>>,
-    dashboard: Arc<tokio::sync::Notify>,
+    dashboard: Arc<DashboardNudge>,
     one_filesystem: bool,
     /// See [`Backend::set_safe_after`].
     safe_after: Arc<Mutex<Option<u64>>>,
@@ -217,7 +248,7 @@ impl LocalBackend {
             root: Arc::new(Mutex::new(root)),
             sink: None,
             plans: Arc::new(Mutex::new(Plans::default())),
-            dashboard: Arc::new(tokio::sync::Notify::new()),
+            dashboard: Arc::new(DashboardNudge::default()),
             one_filesystem: false,
             safe_after: Arc::new(Mutex::new(None)),
         }
@@ -293,7 +324,7 @@ impl Backend for LocalBackend {
                     event,
                     Event::TreeUpdated(_) | Event::Volumes { .. } | Event::Alert(_)
                 ) {
-                    dashboard.notify_one();
+                    dashboard.changed();
                 }
                 let current = listener_root.lock().clone();
                 match event {
@@ -378,8 +409,16 @@ impl Backend for LocalBackend {
         let engine = self.engine.clone();
         let sink = self.sink();
         let plans = Arc::clone(&self.plans);
+        let (root, one_filesystem) = (self.root.lock().clone(), self.one_filesystem);
         self.handle.spawn(async move {
-            let mut plan = engine.plan_for_paths(&request.paths);
+            let paths = match &request.safe {
+                Some(safe) => {
+                    let window = safe.safe_after.map(std::time::Duration::from_secs);
+                    safe.filter(engine.safe_paths(&[root], one_filesystem, window).await)
+                }
+                None => request.paths.clone(),
+            };
+            let mut plan = engine.plan_for_paths(&paths);
             apply_override(&mut plan, &request.action);
             let blocked = match engine.preflight(&plan).await {
                 Ok(b) => b,
@@ -456,8 +495,37 @@ impl Backend for LocalBackend {
         *self.safe_after.lock() = secs;
     }
 
+    fn request_statuses(&mut self, under: PathBuf) {
+        let engine = self.engine.clone();
+        let sink = self.sink();
+        let (root, one_filesystem) = (self.root.lock().clone(), self.one_filesystem);
+        let safe_after = *self.safe_after.lock();
+        self.handle.spawn(async move {
+            let window = safe_after.map(std::time::Duration::from_secs);
+            let items = engine
+                .statuses(&[root], one_filesystem, window, Some(&under))
+                .await;
+            sink.send(BackendEvent::Statuses {
+                under,
+                safe_after,
+                items,
+            });
+        });
+    }
+
+    fn request_history(&mut self, paths: Vec<PathBuf>, since: i64) {
+        let engine = self.engine.clone();
+        let sink = self.sink();
+        self.handle.spawn(async move {
+            match engine.size_history(&paths, since).await {
+                Ok(history) => sink.send(BackendEvent::History(Box::new(history))),
+                Err(e) => sink.send(BackendEvent::Error(format!("history: {e}"))),
+            };
+        });
+    }
+
     fn refresh_dashboard(&mut self) {
-        self.dashboard.notify_one();
+        self.dashboard.now();
         let engine = self.engine.clone();
         let Some(sink) = self.sink.clone() else {
             return;
@@ -521,7 +589,7 @@ pub struct DaemonBackend {
     sink: Option<EventSink>,
     plans: Arc<Mutex<Plans>>,
     shared: Arc<Mutex<DaemonShared>>,
-    dashboard: Arc<tokio::sync::Notify>,
+    dashboard: Arc<DashboardNudge>,
     one_filesystem: bool,
 }
 
@@ -546,7 +614,7 @@ impl DaemonBackend {
                 path,
                 ..DaemonShared::default()
             })),
-            dashboard: Arc::new(tokio::sync::Notify::new()),
+            dashboard: Arc::new(DashboardNudge::default()),
             one_filesystem: false,
         }
     }
@@ -790,7 +858,7 @@ impl Backend for DaemonBackend {
                     event,
                     Event::TreeUpdated(_) | Event::Volumes { .. } | Event::Alert(_)
                 ) {
-                    dashboard.notify_one();
+                    dashboard.changed();
                 }
                 let (event_path, tree_root) = {
                     let shared = shared.lock();
@@ -893,15 +961,30 @@ impl Backend for DaemonBackend {
         let plans = Arc::clone(&self.plans);
         let settings = Arc::clone(&self.settings);
         let data_dir = self.data_dir.clone();
+        let (path, one_filesystem) = (self.shared.lock().path.clone(), self.one_filesystem);
         self.with_client("plan", move |mut client, sink| async move {
-            let mut plan: Plan = match client
-                .request(Request::Plan {
-                    paths: request.paths.clone(),
-                })
-                .await?
-            {
-                Response::Plan { plan } => serde_json::from_value(plan)?,
-                other => anyhow::bail!("unexpected response {other:?}"),
+            let paths = match &request.safe {
+                Some(safe) => match client
+                    .request(Request::SafePaths {
+                        roots: vec![path],
+                        one_filesystem,
+                        safe_after_secs: safe.safe_after,
+                    })
+                    .await?
+                {
+                    Response::Paths { paths } => safe.filter(paths),
+                    other => anyhow::bail!("unexpected response {other:?}"),
+                },
+                None => request.paths.clone(),
+            };
+            // An empty plan request means "select by policy" to the daemon.
+            let mut plan: Plan = if paths.is_empty() {
+                Plan::from_candidates(&[])
+            } else {
+                match client.request(Request::Plan { paths }).await? {
+                    Response::Plan { plan } => serde_json::from_value(plan)?,
+                    other => anyhow::bail!("unexpected response {other:?}"),
+                }
             };
             apply_override(&mut plan, &request.action);
             let checked = plan.clone();
@@ -969,8 +1052,52 @@ impl Backend for DaemonBackend {
         self.shared.lock().safe_after = secs;
     }
 
+    fn request_statuses(&mut self, under: PathBuf) {
+        let (path, safe_after) = {
+            let shared = self.shared.lock();
+            (shared.path.clone(), shared.safe_after)
+        };
+        let one_filesystem = self.one_filesystem;
+        self.with_client("statuses", move |mut client, sink| async move {
+            match client
+                .request(Request::Statuses {
+                    roots: vec![path],
+                    one_filesystem,
+                    safe_after_secs: safe_after,
+                    under: Some(under.clone()),
+                })
+                .await?
+            {
+                Response::Items { items } => {
+                    sink.send(BackendEvent::Statuses {
+                        under,
+                        safe_after,
+                        items,
+                    });
+                    Ok(())
+                }
+                other => anyhow::bail!("unexpected response {other:?}"),
+            }
+        });
+    }
+
+    fn request_history(&mut self, paths: Vec<PathBuf>, since: i64) {
+        self.with_client("history", move |mut client, sink| async move {
+            match client
+                .request(Request::SizeHistory { paths, since })
+                .await?
+            {
+                Response::SizeHistory(history) => {
+                    sink.send(BackendEvent::History(history));
+                    Ok(())
+                }
+                other => anyhow::bail!("unexpected response {other:?}"),
+            }
+        });
+    }
+
     fn refresh_dashboard(&mut self) {
-        self.dashboard.notify_one();
+        self.dashboard.now();
         self.with_client("dashboard", |mut client, sink| async move {
             if let Response::Volumes { volumes } = client.request(Request::Volumes).await? {
                 sink.send(BackendEvent::Volumes(volumes));

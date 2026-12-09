@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bclean_model::{ActionSpec, AlertEvent, Classification, DashboardSummary, VolumeStats};
+use bclean_model::{
+    ActionSpec, AlertEvent, Classification, CleanEvent, DashboardItem, DashboardSummary,
+    PathSeries, SizeHistory, VolumeStats,
+};
 use bclean_tree::{NodeId, SizeMode, Tree};
 
 use crate::backend::{
@@ -32,6 +35,13 @@ pub struct InMemoryBackend {
     item_delay: Duration,
     sink: Option<EventSink>,
     next_plan_id: u64,
+    /// Canned statuses (by default the dashboard's top items).
+    statuses: Option<Vec<DashboardItem>>,
+    /// Canned size history, per directory.
+    history: BTreeMap<PathBuf, Vec<(i64, u64)>>,
+    /// Canned cleans for the timeline.
+    cleans: Vec<CleanEvent>,
+    safe_after: Option<u64>,
     /// Every request received, for tests.
     pub log: Vec<String>,
 }
@@ -97,6 +107,28 @@ impl InMemoryBackend {
     #[must_use]
     pub fn with_alerts(mut self, alerts: Vec<AlertEvent>) -> Self {
         self.alerts = alerts;
+        self
+    }
+
+    /// Sets the statuses answered to [`Backend::request_statuses`] (by default the
+    /// dashboard's top items).
+    #[must_use]
+    pub fn with_statuses(mut self, items: Vec<DashboardItem>) -> Self {
+        self.statuses = Some(items);
+        self
+    }
+
+    /// Sets the size history of `path` answered to [`Backend::request_history`].
+    #[must_use]
+    pub fn with_history(mut self, path: PathBuf, points: Vec<(i64, u64)>) -> Self {
+        self.history.insert(path, points);
+        self
+    }
+
+    /// Sets the cleans answered with the size history.
+    #[must_use]
+    pub fn with_cleans(mut self, cleans: Vec<CleanEvent>) -> Self {
+        self.cleans = cleans;
         self
     }
 
@@ -201,10 +233,21 @@ impl Backend for InMemoryBackend {
     }
 
     fn build_plan(&mut self, request: PlanRequest) {
-        self.log.push(format!("plan {}", request.paths.len()));
+        let paths = if let Some(safe) = request.safe {
+            self.log.push(format!("safe plan {:?}", safe.safe_after));
+            safe.filter(
+                self.dashboard
+                    .as_ref()
+                    .filter(|d| d.safe_after_secs == safe.safe_after)
+                    .map(|d| d.reclaimable.safe_paths.clone())
+                    .unwrap_or_default(),
+            )
+        } else {
+            self.log.push(format!("plan {}", request.paths.len()));
+            request.paths.clone()
+        };
         let tree = self.tree.clone();
-        let items = request
-            .paths
+        let items = paths
             .iter()
             .map(|path| {
                 let class = self.classifications.get(path);
@@ -271,10 +314,53 @@ impl Backend for InMemoryBackend {
 
     fn set_safe_after(&mut self, secs: Option<u64>) {
         self.log.push(format!("set_safe_after {secs:?}"));
+        self.safe_after = secs;
         // The canned summary stays as it is, labeled with the window it now answers for.
         if let Some(summary) = &mut self.dashboard {
             summary.safe_after_secs = secs;
         }
+    }
+
+    fn request_statuses(&mut self, under: PathBuf) {
+        self.log.push(format!("statuses {}", under.display()));
+        let items = self
+            .statuses
+            .clone()
+            .or_else(|| self.dashboard.as_ref().map(|d| d.top_items.clone()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.path.starts_with(&under))
+            .collect();
+        self.send(BackendEvent::Statuses {
+            under,
+            safe_after: self.safe_after,
+            items,
+        });
+    }
+
+    fn request_history(&mut self, paths: Vec<PathBuf>, since: i64) {
+        self.log.push(format!("history {}", paths.len()));
+        let series = paths
+            .into_iter()
+            .map(|path| PathSeries {
+                points: self
+                    .history
+                    .get(&path)
+                    .map(|p| p.iter().copied().filter(|(at, _)| *at >= since).collect())
+                    .unwrap_or_default(),
+                path,
+            })
+            .collect();
+        self.send(BackendEvent::History(Box::new(SizeHistory {
+            since,
+            series,
+            cleans: self
+                .cleans
+                .iter()
+                .filter(|c| c.at >= since)
+                .cloned()
+                .collect(),
+        })));
     }
 
     fn refresh_dashboard(&mut self) {

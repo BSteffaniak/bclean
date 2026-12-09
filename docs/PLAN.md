@@ -161,7 +161,14 @@ alarms, and can auto-clean).
   status`, and the bmux plugin all render the same numbers. Paths inside nested roots are taken
   from the deepest root and counted once.
 - "Safe now" is exactly what `SelectSpec::safe()` picks (stale items of automatic rules), so
-  the number matches what `c` plans; the idle window (`i`/`I`) decides what counts as stale.
+  the number matches what `c` plans; the idle window decides what counts as stale. Each item
+  gets one verdict for every window (`safe`, `in use`, `recent`, `review`, with a note: what
+  uses it, what forced it stale, why it needs a decision), so the summary carries the safe
+  total of every window (`ReclaimSummary::windows`): the picker (`i`) shows them, and a new
+  window's total shows at once while the summary is recomputed. `c` never plans from a
+  summary: the backend asks `Request::SafePaths` for the current window, the same selection
+  the summary counts, so a window changed a moment ago is the one cleaned. The last window
+  is remembered in `tui-state.json` in the data directory.
   Automatic is opt-out: built-in rules for anything ephemeral, high-confidence, and not
   expensive to regenerate (build output, temp files, logs, package caches, dependencies) are
   `auto`; kept manual are browser and IDE caches (held open by running apps), virtualenvs
@@ -177,9 +184,48 @@ alarms, and can auto-clean).
   does not).
 - Volume composition matches roots to volumes by device id; the forecast is a least-squares
   trend over the last 7 days of samples (shown after 6 hours of history).
-- TUI backends refresh the summary on tree, volume, and alert events, at most every 2 seconds.
+- A summary over half a million directories and ~30k items takes ~0.3 s: process paths are
+  indexed (one range lookup per item instead of comparing each with every process), project
+  roots come from the in-memory tree, not the filesystem, and project lookups walk parent
+  links. The largest items are listed whatever their status (the biggest space matters on a
+  full disk); trimmed items left at zero bytes are not listed. Growth lists the directory that
+  explains the growth, not every ancestor rollups recorded.
+- TUI backends refresh the summary on tree, volume, and alert events, at most every 2 seconds,
+  and right away when the user asks (a new window cuts the pause short).
   Plain `bclean` opens it (`tui.start_view`), with the browser rooted at the index root holding
   the current directory so every dashboard row can drill into it.
+
+## TUI views
+
+- Eight views, switched with the number keys or the clickable view bar: Overview (the
+  dashboard), Files (the browser and its lenses), Map, Types, Age, Flame, Timeline, Review.
+  Every view but the overview shows one shared scope, the browser's current directory:
+  zooming the map into a folder and switching to Types shows that folder's types. The last
+  view, map style and colors, and review decisions are remembered in `tui-state.json`.
+- Map: a squarified treemap (`layout::squarify`) of the scope, labeled tiles with directory
+  title rows or dense half-block "cushions" (`z`), 1–4 levels deep (`d`), colored by status,
+  file type, kind, or age (`m`). Children too small to see fold into one "N small" tile.
+  Status colors come from `Request::Statuses`: every reclaimable item under a directory with
+  the verdict the dashboard gives it (`Engine::statuses`); paths inside an item take its
+  status, directories holding items a tint of the largest one's. Flame: an icicle chart of the
+  same data (`layout::partition`); arrows walk parent, largest child, and siblings.
+- Types and Age come from one pass over the scope's subtree in the UI (`analysis::analyze`):
+  bytes and largest files per extension and family, and per child per modification-age
+  bucket. Summarized directories (never listed by file) are counted apart. Subtrees over 150k
+  entries are analyzed on a worker thread; live tree updates re-run it at most every 10 s.
+- Timeline: `Request::SizeHistory` returns the rollup series of the scope and its largest
+  subfolders plus the journal's cleans; the chart stacks the subfolders (the rest is
+  "other"), marks cleans, and reads out what changed at a point or across a dragged range.
+- Review: the items under the scope that are not safe yet (needs review, used recently),
+  largest first, one decision at a time: clean, keep for 30 days, never ask, or skip.
+  Decisions live in the UI state file, not the config.
+- Mouse-first: renderers register a target for every interactive rectangle as they paint
+  (`hits`), and the same rectangle goes into bmux's interaction scene with a role, so the
+  terminal shows a hand over rows, tabs, and buttons and resize arrows over dividers. Input
+  is routed against the last painted frame, topmost first. Clicks select, double clicks open
+  or zoom, right clicks open a context menu, the wheel scrolls lists and zooms the map and
+  flame chart, dividers and timeline ranges drag, shift- and ctrl-clicks mark rows. Key hints,
+  breadcrumbs, the idle-window chip, and plan-review buttons are clickable.
 
 ## Daemon
 

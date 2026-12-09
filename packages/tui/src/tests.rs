@@ -138,18 +138,18 @@ fn filter_typing() {
 #[test]
 fn lenses_flatten_and_jump() {
     let (mut app, mut rx) = setup(backend());
-    press(&mut app, &mut rx, &[ch('4')]);
+    app.set_lens(Lens::Reclaimable);
     assert_eq!(app.lens(), Lens::Reclaimable);
     assert_eq!(selected_name(&mut app), "target", "sorted by score");
     press(&mut app, &mut rx, &[key(KeyCode::Tab)]);
     assert_eq!(app.lens(), Lens::All, "tab skips the unavailable lens");
-    press(&mut app, &mut rx, &[ch('2')]);
+    press(&mut app, &mut rx, &[key(KeyCode::Tab)]);
     assert_eq!(app.listing().len(), 1);
     press(&mut app, &mut rx, &[key(KeyCode::Enter)]);
     assert_eq!(app.lens(), Lens::All);
     assert_eq!(app.tree().unwrap().path(app.cwd()), Path::new("/r/c"));
     assert_eq!(selected_name(&mut app), "target");
-    press(&mut app, &mut rx, &[ch('5')]);
+    app.set_lens(Lens::GrewSince);
     assert_eq!(app.lens(), Lens::All, "grew-since is a hook only");
     assert!(app.message.is_some());
 }
@@ -499,9 +499,9 @@ fn reloads_replace_tree_and_classifications_together() {
 fn dashboard_toggle_and_quit() {
     let (mut app, mut rx) = setup(backend());
     press(&mut app, &mut rx, &[ch('D')]);
-    assert_eq!(app.view(), View::Dashboard);
+    assert_eq!(app.view(), View::Overview);
     press(&mut app, &mut rx, &[key(KeyCode::Escape)]);
-    assert_eq!(app.view(), View::Browser);
+    assert_eq!(app.view(), View::Files);
     assert_eq!(app.handle_key(ch('q')), Handled::Quit);
 }
 
@@ -535,29 +535,33 @@ fn render_browser_snapshot() {
     let screen = render_to_text(&mut app, 120, 14);
     let text = screen.join("\n");
     assert!(screen[0].starts_with(" bclean "), "{text}");
-    assert!(screen[0].contains("/r"), "{text}");
     assert!(
-        screen[1].contains("1 All") && screen[1].contains("4 Reclaimable"),
+        screen[0].contains("2 Files") && screen[0].contains("3 Map"),
+        "{text}"
+    );
+    assert!(screen[1].contains("/r"), "{text}");
+    assert!(
+        screen[2].contains("1 All") && screen[2].contains("4 Reclaimable"),
         "{text}"
     );
     assert!(
-        screen[2].contains("↓Size") && screen[2].contains("Name"),
+        screen[3].contains("↓Size") && screen[3].contains("Name"),
         "{text}"
     );
     // Rows: c (500 B, contains target), b (300 B, stale), a, .hidden.
     assert!(
-        screen[3].contains("500 B") && screen[3].contains("c/"),
+        screen[4].contains("500 B") && screen[4].contains("c/"),
         "{text}"
     );
-    assert!(screen[3].contains("inside"), "{text}");
+    assert!(screen[4].contains("inside"), "{text}");
     assert!(
-        screen[4].contains("300 B") && screen[4].contains("stale 40d"),
+        screen[5].contains("300 B") && screen[5].contains("stale 40d"),
         "{text}"
     );
-    assert!(screen[4].contains("3.00"), "score column: {text}");
-    assert!(screen[5].contains("a/"), "{text}");
+    assert!(screen[5].contains("3.00"), "score column: {text}");
+    assert!(screen[6].contains("a/"), "{text}");
     assert!(
-        screen[13].contains("move") && screen[13].contains("mark"),
+        screen[13].contains("open") && screen[13].contains("mark"),
         "{text}"
     );
     assert!(screen[12].contains("960 B"), "status shows totals: {text}");
@@ -579,7 +583,7 @@ fn size_bars_are_scaled_to_the_whole_listing() {
     let screen = render_to_text(&mut app, 120, 12);
     let text = screen.join("\n");
     assert!(
-        screen[3].contains("big") && screen[3].contains("██████████"),
+        screen[4].contains("big") && screen[4].contains("██████████"),
         "{text}"
     );
 
@@ -648,20 +652,21 @@ fn plan_review_moves_a_cursor_shows_details_and_leaves_items_out() {
     );
 }
 
-/// The clean-safe idle window steps with i/I, shows on the dashboard, and an open clean-safe
-/// plan is rebuilt from the dashboard computed with the new window.
+/// The clean-safe idle window is chosen in a picker showing what each window cleans; an open
+/// clean-safe review steps it with i/I and is rebuilt for it right away.
 #[test]
-fn safe_window_steps_and_rebuilds_the_clean_safe_plan() {
+fn safe_window_is_picked_and_rebuilds_the_clean_safe_plan() {
     let (mut app, mut rx) = dashboard_app();
     let text = render_to_text(&mut app, 200, 50).join("\n");
-    assert!(text.contains("c clean  per rule"), "{text}");
+    assert!(text.contains("idle per rule"), "{text}");
 
     press(&mut app, &mut rx, &[ch('c')]);
     assert!(matches!(app.modal(), Some(Modal::PlanPreview { .. })));
-    let text = render_to_text(&mut app, 120, 30).join("\n");
+    let text = render_to_text(&mut app, 140, 30).join("\n");
     assert!(text.contains("safe when idle per rule"), "{text}");
+    assert!(text.contains("i ≥ 7d → 500 B"), "{text}");
 
-    // Down to 7 days: the plan is rebuilt for it.
+    // Shorter in the review: rebuilt for the new window at once.
     press(&mut app, &mut rx, &[ch('i')]);
     assert_eq!(app.safe_after, Some(7 * 86_400));
     assert!(
@@ -669,14 +674,89 @@ fn safe_window_steps_and_rebuilds_the_clean_safe_plan() {
         "{:?}",
         app.modal()
     );
-    let text = render_to_text(&mut app, 120, 30).join("\n");
+    assert!(
+        app.backend()
+            .log
+            .contains(&format!("safe plan {:?}", Some(7 * 86_400))),
+        "{:?}",
+        app.backend().log
+    );
+    let text = render_to_text(&mut app, 140, 30).join("\n");
     assert!(text.contains("safe when idle ≥ 7d"), "{text}");
 
-    // I steps back up, wrapping from the rules' thresholds to "any time".
-    press(&mut app, &mut rx, &[key(KeyCode::Escape), ch('I'), ch('I')]);
-    assert_eq!(app.safe_after, Some(0));
+    // The picker lists every window with what it cleans; enter chooses.
+    press(&mut app, &mut rx, &[key(KeyCode::Escape), ch('i')]);
+    assert!(matches!(
+        app.modal(),
+        Some(Modal::WindowPicker { cursor: 1 })
+    ));
+    let text = render_to_text(&mut app, 140, 30).join("\n");
+    assert!(
+        text.contains("Safe when idle") && text.contains("800 B"),
+        "{text}"
+    );
+    press(&mut app, &mut rx, &[ch('j'); 5]);
+    press(&mut app, &mut rx, &[key(KeyCode::Enter)]);
+    assert_eq!(app.safe_after, Some(3_600));
+    assert!(app.modal().is_none());
     let text = render_to_text(&mut app, 200, 50).join("\n");
-    assert!(text.contains("c clean  any idle"), "{text}");
+    assert!(text.contains("idle ≥ 1h"), "{text}");
+
+    // I steps back up, wrapping from the rules' thresholds to "any time".
+    press(&mut app, &mut rx, &[ch('I')]);
+    assert_eq!(app.safe_after, Some(3 * 3_600));
+}
+
+/// Right after the window changes, the dashboard shows the new window's safe total (known
+/// from every window's totals) while it recomputes, and c asks the backend for exactly that
+/// window, never planning from the summary of the old one.
+#[test]
+fn clean_safe_right_after_a_window_change_uses_the_new_window() {
+    let (mut app, mut rx) = dashboard_app();
+    press(
+        &mut app,
+        &mut rx,
+        &[
+            ch('i'),
+            ch('j'),
+            ch('j'),
+            ch('j'),
+            ch('j'),
+            ch('j'),
+            ch('j'),
+        ],
+    );
+    press(&mut app, &mut rx, &[key(KeyCode::Enter)]);
+    assert_eq!(app.safe_after, Some(3_600));
+    // A summary still computed for the old window arrives late.
+    let mut late = app.dashboard.as_deref().unwrap().clone();
+    late.safe_after_secs = None;
+    app.apply(BackendEvent::Dashboard(Box::new(late)));
+    let text = render_to_text(&mut app, 200, 50).join("\n");
+    assert!(text.contains("recomputing"), "{text}");
+    assert!(text.contains("800 B in 2 items"), "{text}");
+
+    press(&mut app, &mut rx, &[ch('c')]);
+    assert!(
+        app.backend()
+            .log
+            .contains(&format!("safe plan {:?}", Some(3_600))),
+        "{:?}",
+        app.backend().log
+    );
+}
+
+/// From the picker, c chooses the window and opens its clean-safe review in one step.
+#[test]
+fn picker_c_chooses_and_reviews() {
+    let (mut app, mut rx) = dashboard_app();
+    press(&mut app, &mut rx, &[ch('i'), ch('G'), ch('c')]);
+    assert_eq!(app.safe_after, Some(0));
+    assert!(
+        matches!(app.modal(), Some(Modal::PlanPreview { .. })),
+        "{:?}",
+        app.modal()
+    );
 }
 
 #[test]
@@ -692,17 +772,17 @@ fn render_modals_and_dashboard() {
     assert!(text.contains("measured freed"), "{text}");
     press(&mut app, &mut rx, &[key(KeyCode::Enter), ch('?')]);
     let text = render_to_text(&mut app, 100, 30).join("\n");
-    assert!(text.contains("Navigate"), "{text}");
-    press(&mut app, &mut rx, &[ch('j'); 20]);
+    assert!(text.contains("Views") && text.contains("Mouse"), "{text}");
+    press(&mut app, &mut rx, &[ch('j'); 50]);
     let text = render_to_text(&mut app, 100, 30).join("\n");
     assert!(
-        text.contains("dry run") && !text.contains("Navigate"),
+        text.contains("dry run") && !text.contains("Mouse"),
         "{text}"
     );
     press(&mut app, &mut rx, &[key(KeyCode::Escape), ch('D')]);
     let text = render_to_text(&mut app, 120, 40).join("\n");
     assert!(
-        text.contains("950.0 GiB / 1000.0 GiB") && text.contains("95%"),
+        text.contains("950.0 GiB of 1000.0 GiB used (95%)"),
         "{text}"
     );
     assert!(text.contains("Disk almost full"), "{text}");
@@ -718,7 +798,6 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
         generated_at: 1_700_000_000,
         safe_after_secs: None,
         volumes: vec![VolumeSummary {
-            safe: 0,
             stats: volume,
             indexed: 600 << 30,
             reclaimable: 80 << 30,
@@ -728,12 +807,10 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
             full_in_secs: Some(25 * 86_400),
             own_used: None,
             active: 0,
+            safe: 500,
         }],
         roots: Vec::new(),
         reclaimable: ReclaimSummary {
-            in_use: 0,
-            recent: 0,
-            windows: Vec::new(),
             total: 800,
             items: 2,
             safe: 500,
@@ -743,6 +820,9 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
             ephemeral_fresh: 0,
             durable_stale: 300,
             active: 0,
+            in_use: 0,
+            recent: 0,
+            windows: sample_windows(),
         },
         by_kind: vec![
             KindBucket {
@@ -766,10 +846,10 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
         }],
         top_items: sample_items(),
         projects: vec![ProjectSummary {
-            safe: 0,
             path: PathBuf::from("/r/c"),
             bytes: 500,
             items: 1,
+            safe: 500,
             entries: vec!["target".into()],
             paths: vec![PathBuf::from("/r/c/target")],
             last_activity: None,
@@ -804,12 +884,25 @@ fn sample_summary(volume: VolumeStats) -> DashboardSummary {
     }
 }
 
+/// Safe totals per window: windows of an hour or less find both sample items.
+fn sample_windows() -> Vec<bclean_model::WindowTotal> {
+    bclean_model::SAFE_AFTER_STEPS
+        .iter()
+        .map(|&step| {
+            let short = step.is_some_and(|s| s <= 3_600);
+            bclean_model::WindowTotal {
+                safe_after_secs: step,
+                bytes: if short { 800 } else { 500 },
+                items: if short { 2 } else { 1 },
+            }
+        })
+        .collect()
+}
+
 fn sample_items() -> Vec<bclean_model::DashboardItem> {
     use bclean_model::{DashboardItem, EphemeralKind};
     vec![
         DashboardItem {
-            status: bclean_model::ItemStatus::Safe,
-            note: None,
             path: PathBuf::from("/r/c/target"),
             size: 500,
             category: Some("rust".into()),
@@ -819,10 +912,10 @@ fn sample_items() -> Vec<bclean_model::DashboardItem> {
             score: 9.0,
             safe: true,
             active: false,
+            status: bclean_model::ItemStatus::Safe,
+            note: None,
         },
         DashboardItem {
-            status: bclean_model::ItemStatus::Review,
-            note: None,
             path: PathBuf::from("/r/b"),
             size: 300,
             category: None,
@@ -832,6 +925,8 @@ fn sample_items() -> Vec<bclean_model::DashboardItem> {
             score: 3.0,
             safe: false,
             active: false,
+            status: bclean_model::ItemStatus::Review,
+            note: Some("durable data: not regenerable".into()),
         },
     ]
 }
@@ -839,7 +934,7 @@ fn sample_items() -> Vec<bclean_model::DashboardItem> {
 fn dashboard_app() -> (TestApp, EventReceiver) {
     let (mut app, mut rx) = setup(dashboard_backend());
     press(&mut app, &mut rx, &[ch('D')]);
-    assert_eq!(app.view(), View::Dashboard);
+    assert_eq!(app.view(), View::Overview);
     (app, rx)
 }
 
@@ -850,22 +945,23 @@ fn dashboard_renders_every_panel_at_any_width() {
         let text = render_to_text(&mut app, width, height).join("\n");
         for title in [
             "Disk",
-            "Reclaimable",
+            "Safe to clean",
             "By kind",
-            "Top candidates",
+            "Largest items",
             "Projects",
         ] {
             assert!(text.contains(title), "{width}x{height}: no {title}\n{text}");
         }
         assert!(
-            text.contains("safe now") && text.contains("c clean"),
+            text.contains("500 B in 1 item") && text.contains("c review"),
             "{text}"
         );
+        assert!(text.contains("needs review"), "{text}");
         assert!(text.contains("build output"), "{text}");
         assert!(text.contains("/r/c/target"), "{text}");
         assert!(text.contains("full in ~"), "{text}");
         assert!(
-            text.contains("reclaimable") && text.contains("outside index"),
+            text.contains("reclaimable") && text.contains("unindexed"),
             "{text}"
         );
     }
@@ -891,8 +987,12 @@ fn dashboard_waits_for_its_summary() {
 fn dashboard_kinds_open_a_filtered_lens() {
     let (mut app, mut rx) = dashboard_app();
     // Build output → the Reclaimable lens with only build output.
-    press(&mut app, &mut rx, &[key(KeyCode::Enter)]);
-    assert_eq!(app.view(), View::Browser);
+    press(
+        &mut app,
+        &mut rx,
+        &[key(KeyCode::Tab), key(KeyCode::Tab), key(KeyCode::Enter)],
+    );
+    assert_eq!(app.view(), View::Files);
     assert_eq!(app.lens(), Lens::Reclaimable);
     assert_eq!(app.listing().len(), 1);
     assert_eq!(selected_name(&mut app), "target");
@@ -911,7 +1011,8 @@ fn dashboard_kinds_open_a_filtered_lens() {
     assert_eq!(app.listing().len(), 1);
     assert_eq!(selected_name(&mut app), "b");
     // Switching lenses drops the filter.
-    press(&mut app, &mut rx, &[ch('2'), ch('4')]);
+    app.set_lens(Lens::Ephemeral);
+    app.set_lens(Lens::Reclaimable);
     assert_eq!(app.listing().len(), 2);
 
     // Grouping by ecosystem.
@@ -926,9 +1027,9 @@ fn dashboard_kinds_open_a_filtered_lens() {
 #[test]
 fn dashboard_rows_open_in_the_browser() {
     let (mut app, mut rx) = dashboard_app();
-    // Biggest wins: shown at its location, selected.
-    press(&mut app, &mut rx, &[key(KeyCode::Tab), key(KeyCode::Enter)]);
-    assert_eq!(app.view(), View::Browser);
+    // Largest items (focused first): shown at its location, selected.
+    press(&mut app, &mut rx, &[key(KeyCode::Enter)]);
+    assert_eq!(app.view(), View::Files);
     assert_eq!(app.tree().unwrap().path(app.cwd()), Path::new("/r/c"));
     assert_eq!(selected_name(&mut app), "target");
     // Projects: opened.
@@ -938,11 +1039,16 @@ fn dashboard_rows_open_in_the_browser() {
         &[ch('D'), key(KeyCode::Tab), key(KeyCode::Enter)],
     );
     assert_eq!(app.tree().unwrap().path(app.cwd()), Path::new("/r/c"));
-    // Growth (24h, then 7d).
+    // Growth, past the kinds (24h, then 7d).
     press(
         &mut app,
         &mut rx,
-        &[ch('D'), key(KeyCode::Tab), key(KeyCode::Enter)],
+        &[
+            ch('D'),
+            key(KeyCode::Tab),
+            key(KeyCode::Tab),
+            key(KeyCode::Enter),
+        ],
     );
     assert_eq!(app.tree().unwrap().path(app.cwd()), Path::new("/r/a"));
     press(&mut app, &mut rx, &[ch('D'), ch('w'), key(KeyCode::Enter)]);
@@ -953,11 +1059,7 @@ fn dashboard_rows_open_in_the_browser() {
 fn dashboard_marks_and_plans() {
     let (mut app, mut rx) = dashboard_app();
     // A project marks its reclaimable entries, never the project itself.
-    press(
-        &mut app,
-        &mut rx,
-        &[key(KeyCode::Tab), key(KeyCode::Tab), key(KeyCode::Space)],
-    );
+    press(&mut app, &mut rx, &[key(KeyCode::Tab), key(KeyCode::Space)]);
     assert_eq!(
         app.marked().iter().collect::<Vec<_>>(),
         [Path::new("/r/c/target")]
@@ -1009,12 +1111,8 @@ fn dashboard_reports_paths_outside_the_browsed_tree() {
     });
     summary.top_items[0].path = PathBuf::from("/elsewhere/cache");
     let (mut app, mut rx) = setup(backend().with_dashboard(summary));
-    press(
-        &mut app,
-        &mut rx,
-        &[ch('D'), key(KeyCode::Tab), key(KeyCode::Enter)],
-    );
-    assert_eq!(app.view(), View::Dashboard);
+    press(&mut app, &mut rx, &[ch('D'), key(KeyCode::Enter)]);
+    assert_eq!(app.view(), View::Overview);
     let text = render_to_text(&mut app, 120, 40).join("\n");
     assert!(text.contains("is outside"), "{text}");
 }
@@ -1038,13 +1136,10 @@ fn dashboard_separates_volumes_sharing_a_disk() {
     let (mut app, mut rx) = setup(backend().with_dashboard(summary));
     press(&mut app, &mut rx, &[ch('D')]);
     let text = render_to_text(&mut app, 200, 50).join("\n");
-    assert!(
-        text.contains("305.0 GiB · disk 435.0 GiB / 460.0 GiB"),
-        "{text}"
-    );
-    assert!(text.contains("other volumes 130.0 GiB"), "{text}");
+    assert!(text.contains("435.0 GiB of 460.0 GiB used"), "{text}");
+    assert!(text.contains("other APFS volumes 130.0 GiB"), "{text}");
     // Clones make the index larger than the volume; it is capped, never "negative" outside.
-    assert!(text.contains("outside index 0 B"), "{text}");
+    assert!(!text.contains("unindexed"), "{text}");
 }
 
 #[test]
@@ -1057,7 +1152,7 @@ fn starts_on_the_dashboard_and_opens_the_initial_directory() {
     };
     let mut app = App::new(dashboard_backend(), options, sink);
     pump(&mut app, &mut rx);
-    assert_eq!(app.view(), View::Dashboard);
+    assert_eq!(app.view(), View::Overview);
     assert_eq!(app.tree().unwrap().path(app.cwd()), Path::new("/r/a"));
 }
 
@@ -1115,4 +1210,360 @@ fn huge_directory_renders_only_visible_rows() {
     }
     assert_eq!(app.cache.computed, 1, "listing sorted once, then cached");
     assert!(start.elapsed().as_secs() < 20);
+}
+
+// ----- views and the mouse ------------------------------------------------------------------
+
+use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+use bmux_tui::geometry::Point;
+
+use crate::hits::Target;
+
+/// Renders, then sends a mouse event of `kind` at the top-left cell of `target`.
+fn mouse_on(app: &mut TestApp, rx: &mut EventReceiver, target: &Target, kind: MouseEventKind) {
+    let _ = render_to_text(app, 120, 32);
+    let area = app
+        .frame_hits
+        .area_of(target)
+        .unwrap_or_else(|| panic!("{target:?} was not drawn"));
+    let event = Event::Mouse(MouseEvent::new(kind, Point::new(area.x, area.y)));
+    app.handle_event(&event);
+    pump(app, rx);
+}
+
+fn click(app: &mut TestApp, rx: &mut EventReceiver, target: &Target) {
+    mouse_on(app, rx, target, MouseEventKind::Down(MouseButton::Left));
+}
+
+fn double_click(app: &mut TestApp, rx: &mut EventReceiver, target: &Target) {
+    click(app, rx, target);
+    click(app, rx, target);
+}
+
+fn scope(app: &TestApp) -> PathBuf {
+    app.tree().unwrap().path(app.cwd())
+}
+
+#[test]
+fn number_keys_switch_views_that_share_one_scope() {
+    let (mut app, mut rx) = setup(dashboard_backend());
+    press(&mut app, &mut rx, &[ch('3')]);
+    assert_eq!(app.view(), View::Map);
+    assert!(
+        app.backend().log.iter().any(|l| l == "statuses /r"),
+        "the map asks for statuses: {:?}",
+        app.backend().log
+    );
+    let text = render_to_text(&mut app, 120, 30).join("\n");
+    assert!(text.contains("c/"), "{text}");
+    assert!(
+        text.contains("safe") && text.contains("review"),
+        "legend: {text}"
+    );
+    // Zoom toward the selection (the largest tile, inside c/).
+    press(&mut app, &mut rx, &[key(KeyCode::Enter)]);
+    assert_eq!(scope(&app), Path::new("/r/c"));
+    press(&mut app, &mut rx, &[ch('2')]);
+    assert_eq!(app.view(), View::Files);
+    assert_eq!(scope(&app), Path::new("/r/c"), "files show the same folder");
+    press(&mut app, &mut rx, &[ch('6'), key(KeyCode::Backspace)]);
+    assert_eq!(app.view(), View::Flame);
+    assert_eq!(scope(&app), Path::new("/r"));
+    press(&mut app, &mut rx, &[ch(']'), ch('[')]);
+    assert_eq!(app.view(), View::Flame);
+}
+
+#[test]
+fn every_view_renders_at_any_size() {
+    let now = crate::analysis::unix_now();
+    let backend = dashboard_backend()
+        .with_history(
+            PathBuf::from("/r"),
+            vec![(now - 20 * 86_400, 600), (now - 86_400, 960)],
+        )
+        .with_history(
+            PathBuf::from("/r/c"),
+            vec![(now - 20 * 86_400, 100), (now - 86_400, 500)],
+        );
+    let (mut app, mut rx) = setup(backend);
+    let expect: [(char, &[&str]); 8] = [
+        ('1', &["Safe to clean"]),
+        ('2', &["Name"]),
+        ('3', &["c/", "colors: status"]),
+        ('4', &["(no extension)", "By extension"]),
+        ('5', &["modified", "c/", "older"]),
+        ('6', &["/r", "target"]),
+        ('7', &["last 30 days", "c"]),
+        ('8', &["/r/b", "Never ask", "durable data"]),
+    ];
+    for (digit, needles) in expect {
+        press(&mut app, &mut rx, &[ch(digit)]);
+        for (width, height) in [(160, 40), (120, 30), (80, 24), (40, 12)] {
+            let text = render_to_text(&mut app, width, height).join("\n");
+            if width >= 120 {
+                for needle in needles {
+                    assert!(
+                        text.contains(needle),
+                        "view {digit} at {width}: {needle}\n{text}"
+                    );
+                }
+            }
+        }
+    }
+    // Dense cushions draw half blocks.
+    press(&mut app, &mut rx, &[ch('3'), ch('z')]);
+    let text = render_to_text(&mut app, 120, 30).join("\n");
+    assert!(text.contains('▀'), "{text}");
+}
+
+#[test]
+fn types_and_age_break_the_scope_down() {
+    let mut tree = Tree::new("/r", EntryMeta::dir());
+    let movies = tree.add_child_raw(NodeId::ROOT, OsStr::new("movies"), EntryMeta::dir());
+    tree.add_child_raw(movies, OsStr::new("a.mov"), file(900, 1));
+    tree.add_child_raw(NodeId::ROOT, OsStr::new("b.zip"), file(100, 1));
+    tree.recompute_aggregates();
+    let (mut app, mut rx) = setup(InMemoryBackend::new(tree));
+    press(&mut app, &mut rx, &[ch('4')]);
+    let analysis = app
+        .analysis
+        .clone()
+        .expect("small trees are analyzed at once");
+    assert_eq!(analysis.types[0].label, ".mov");
+    let text = render_to_text(&mut app, 120, 30).join("\n");
+    assert!(text.contains(".mov") && text.contains(".zip"), "{text}");
+    // The largest .mov opens in the file list; M lights .mov files on the map.
+    press(&mut app, &mut rx, &[ch('M')]);
+    assert_eq!(app.view(), View::Map);
+    assert_eq!(app.map.highlight.as_deref(), Some("mov"));
+    press(&mut app, &mut rx, &[key(KeyCode::Escape), ch('4'), ch('g')]);
+    assert_eq!(app.type_rows()[0].label, "video");
+    press(&mut app, &mut rx, &[key(KeyCode::Tab), key(KeyCode::Enter)]);
+    assert_eq!(app.view(), View::Files);
+    assert_eq!(selected_name(&mut app), "a.mov");
+    // Age: enter zooms into the selected folder.
+    press(
+        &mut app,
+        &mut rx,
+        &[key(KeyCode::Backspace), ch('5'), key(KeyCode::Enter)],
+    );
+    assert_eq!(scope(&app), Path::new("/r/movies"));
+}
+
+#[test]
+fn review_decisions_shrink_the_queue_and_are_remembered() {
+    let (mut app, mut rx) = setup(dashboard_backend());
+    press(&mut app, &mut rx, &[ch('8')]);
+    assert_eq!(app.review_queue().len(), 1, "only what is not safe yet");
+    click(&mut app, &mut rx, &Target::char('k'));
+    assert_eq!(app.review_queue().len(), 0);
+    assert!(app.review_memory().kept.contains_key(Path::new("/r/b")));
+    press(&mut app, &mut rx, &[ch('a')]);
+    assert_eq!(app.review_queue().len(), 1, "everything: the safe item too");
+    press(&mut app, &mut rx, &[ch('x')]);
+    assert!(
+        app.review_memory()
+            .ignored
+            .contains(Path::new("/r/c/target"))
+    );
+}
+
+#[test]
+fn clicks_switch_views_open_rows_and_sort() {
+    let (mut app, mut rx) = setup(backend());
+    click(&mut app, &mut rx, &Target::View(View::Map));
+    assert_eq!(app.view(), View::Map);
+    click(&mut app, &mut rx, &Target::View(View::Files));
+    // Rows: c, b, a, .hidden; a double click opens a.
+    double_click(&mut app, &mut rx, &Target::Row(2));
+    assert_eq!(scope(&app), Path::new("/r/a"));
+    click(&mut app, &mut rx, &Target::Dir(PathBuf::from("/r")));
+    assert_eq!(scope(&app), Path::new("/r"));
+    click(&mut app, &mut rx, &Target::Sort(crate::SortBy::Name));
+    assert_eq!(app.sort.by, crate::SortBy::Name);
+    click(&mut app, &mut rx, &Target::Lens(Lens::Reclaimable));
+    assert_eq!(app.lens(), Lens::Reclaimable);
+    // A key hint acts like its key.
+    click(&mut app, &mut rx, &Target::char('?'));
+    assert!(matches!(app.modal(), Some(Modal::Help { .. })));
+    // A click outside a modal closes it.
+    click(&mut app, &mut rx, &Target::Backdrop);
+    assert!(app.modal().is_none());
+}
+
+#[test]
+fn shift_and_ctrl_clicks_mark_rows() {
+    let (mut app, mut rx) = setup(backend());
+    click(&mut app, &mut rx, &Target::Row(0));
+    let _ = render_to_text(&mut app, 120, 32);
+    let area = app.frame_hits.area_of(&Target::Row(2)).unwrap();
+    let mut event = MouseEvent::new(
+        MouseEventKind::Down(MouseButton::Left),
+        Point::new(area.x, area.y),
+    );
+    event.modifiers.shift = true;
+    app.handle_event(&Event::Mouse(event));
+    assert_eq!(app.marked().len(), 3, "c, b, a: {:?}", app.marked());
+    event.modifiers = bmux_tui::event::MouseModifiers {
+        ctrl: true,
+        ..bmux_tui::event::MouseModifiers::NONE
+    };
+    app.handle_event(&Event::Mouse(event));
+    assert_eq!(app.marked().len(), 2, "ctrl-click toggles a back off");
+}
+
+#[test]
+fn right_click_opens_a_menu_of_actions() {
+    let (mut app, mut rx) = setup(backend());
+    mouse_on(
+        &mut app,
+        &mut rx,
+        &Target::Row(1),
+        MouseEventKind::Down(MouseButton::Right),
+    );
+    let Some(Modal::Menu(menu)) = app.modal().cloned() else {
+        panic!("{:?}", app.modal());
+    };
+    assert_eq!(menu.path, Path::new("/r/b"));
+    let mark = menu
+        .items
+        .iter()
+        .position(|i| *i == crate::MenuAction::Mark)
+        .unwrap();
+    let text = render_to_text(&mut app, 120, 32).join("\n");
+    assert!(text.contains("Mark / unmark"), "{text}");
+    click(&mut app, &mut rx, &Target::MenuItem(mark));
+    assert!(app.modal().is_none());
+    assert!(app.marked().contains(Path::new("/r/b")));
+}
+
+#[test]
+fn map_tiles_select_on_click_and_zoom_on_double_click() {
+    let (mut app, mut rx) = setup(dashboard_backend());
+    press(&mut app, &mut rx, &[ch('3')]);
+    let _ = render_to_text(&mut app, 120, 32);
+    let tile = Target::Node(PathBuf::from("/r/b"));
+    mouse_on(&mut app, &mut rx, &tile, MouseEventKind::Move);
+    assert_eq!(app.hover, Some(tile.clone()));
+    click(&mut app, &mut rx, &tile);
+    assert_eq!(app.map.selected.as_deref(), Some(Path::new("/r/b")));
+    let text = render_to_text(&mut app, 120, 32).join("\n");
+    assert!(
+        text.contains("durable data"),
+        "the strip explains it: {text}"
+    );
+    // The wheel zooms in toward the tile under the pointer and back out.
+    let c = Target::Node(PathBuf::from("/r/c/target"));
+    mouse_on(&mut app, &mut rx, &c, MouseEventKind::ScrollUp);
+    assert_eq!(scope(&app), Path::new("/r/c"));
+    mouse_on(&mut app, &mut rx, &c, MouseEventKind::ScrollDown);
+    assert_eq!(scope(&app), Path::new("/r"));
+    // Arrow keys move between tiles.
+    let before = app.map.selected.clone();
+    press(
+        &mut app,
+        &mut rx,
+        &[key(KeyCode::Right), key(KeyCode::Down)],
+    );
+    assert_ne!(app.map.selected, before);
+}
+
+#[test]
+fn clean_safe_in_a_view_covers_only_its_scope() {
+    let (mut app, mut rx) = setup(dashboard_backend());
+    press(&mut app, &mut rx, &[ch('3'), ch('c')]);
+    let Some(Modal::PlanPreview { plan, .. }) = app.modal().cloned() else {
+        panic!("{:?}", app.modal());
+    };
+    assert_eq!(plan.items.len(), 1, "c/target");
+    press(&mut app, &mut rx, &[key(KeyCode::Escape)]);
+    let a = app.tree().unwrap().find(Path::new("/r/a")).unwrap();
+    app.set_scope(a);
+    press(&mut app, &mut rx, &[ch('c')]);
+    let Some(Modal::PlanPreview { plan, .. }) = app.modal().cloned() else {
+        panic!("{:?}", app.modal());
+    };
+    assert!(plan.items.is_empty(), "nothing safe under /r/a");
+}
+
+#[test]
+fn the_idle_chip_and_picker_rows_are_clickable() {
+    let (mut app, mut rx) = setup(dashboard_backend());
+    click(&mut app, &mut rx, &Target::IdleWindow);
+    assert!(matches!(app.modal(), Some(Modal::WindowPicker { .. })));
+    click(&mut app, &mut rx, &Target::PickerRow(2));
+    assert_eq!(app.safe_after, bclean_model::SAFE_AFTER_STEPS[2]);
+    assert!(app.modal().is_none());
+}
+
+#[test]
+fn dividers_drag_to_resize() {
+    let (mut app, mut rx) = setup(dashboard_backend());
+    press(&mut app, &mut rx, &[ch('1')]);
+    let _ = render_to_text(&mut app, 140, 40);
+    let (area, target) = app
+        .frame_hits
+        .iter()
+        .find(|(_, t)| matches!(t, Target::Split(..)))
+        .cloned()
+        .expect("a divider");
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Down(MouseButton::Left),
+        Point::new(area.x, area.y),
+    )));
+    assert!(matches!(
+        target,
+        Target::Split(crate::hits::Split::Overview, _)
+    ));
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Drag(MouseButton::Left),
+        Point::new(42, area.y),
+    )));
+    assert_eq!(app.splits.overview, 30);
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Up(MouseButton::Left),
+        Point::new(42, area.y),
+    )));
+    assert!(app.drag.is_none());
+}
+
+#[test]
+fn timeline_shows_what_grew() {
+    let now = crate::analysis::unix_now();
+    let backend = backend()
+        .with_history(
+            PathBuf::from("/r"),
+            vec![(now - 20 * 86_400, 600), (now - 2 * 86_400, 960)],
+        )
+        .with_history(
+            PathBuf::from("/r/c"),
+            vec![(now - 20 * 86_400, 100), (now - 2 * 86_400, 500)],
+        );
+    let (mut app, mut rx) = setup(backend);
+    press(&mut app, &mut rx, &[ch('7')]);
+    assert!(app.backend().log.iter().any(|l| l.starts_with("history")));
+    let text = render_to_text(&mut app, 120, 30).join("\n");
+    assert!(text.contains("+400 B"), "c grew over the span: {text}");
+    // Drag across the chart: the readout covers the range.
+    let _ = render_to_text(&mut app, 120, 30);
+    let first = app.frame_hits.area_of(&Target::Day(0)).unwrap();
+    let last = app
+        .frame_hits
+        .area_of(&Target::Day(app.node_layout_width - 1))
+        .unwrap();
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Down(MouseButton::Left),
+        Point::new(first.x, first.y),
+    )));
+    let _ = render_to_text(&mut app, 120, 30);
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Drag(MouseButton::Left),
+        Point::new(last.x, last.y),
+    )));
+    assert!(app.timeline.range.is_some());
+    let text = render_to_text(&mut app, 120, 30).join("\n");
+    assert!(text.contains("over the range"), "{text}");
+    // Enter zooms into what grew most.
+    press(&mut app, &mut rx, &[key(KeyCode::Enter)]);
+    assert_eq!(scope(&app), Path::new("/r/c"));
 }

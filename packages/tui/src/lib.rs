@@ -27,24 +27,39 @@
 //! `bmux_tui_runtime`'s `Program` model. Rendering is therefore testable headlessly by painting
 //! into a `bmux_tui::buffer::Buffer`.
 
+mod age;
+pub mod analysis;
 mod app;
 pub mod backend;
 pub mod dashboard;
+mod flame;
 mod format;
+pub mod hits;
+pub mod layout;
 pub mod listing;
+mod map;
 mod memory;
+mod mouse;
+pub mod palette;
 mod program;
 mod render;
+mod review;
+mod timeline;
+mod types_view;
+pub mod views;
 pub mod widgets;
 
-pub use app::{App, ExecState, Handled, MessageLevel, Modal, TuiOptions, View};
+pub use app::{App, ExecState, Handled, Menu, MessageLevel, Modal, Splits, TuiOptions};
 pub use backend::{
     ActionOverride, Backend, BackendEvent, BackendMode, BackendStatus, CleanPlan, CleanReport,
-    EventReceiver, EventSink, ExecutionEvent, ItemOutcome, PlanItem, PlanRequest, ScanProgress,
+    EventReceiver, EventSink, ExecutionEvent, ItemOutcome, PlanItem, PlanRequest, SafeSelection,
+    ScanProgress,
 };
 pub use listing::{Lens, SortBy, SortSpec};
 pub use memory::InMemoryBackend;
+pub use mouse::MenuAction;
 pub use program::{BcleanProgram, Msg, TuiError, TuiExit, run};
+pub use views::{ColorBy, MapState, ReviewMemory, View};
 
 /// Renders `app` into an off-screen buffer of `width` × `height` cells.
 ///

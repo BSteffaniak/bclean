@@ -3,7 +3,7 @@
 //! Only the visible rows of the current listing are ever touched; listings themselves come from
 //! the [`crate::listing::ListingCache`].
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -15,10 +15,6 @@ use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::style::{Color, Modifier, Style};
 use bmux_tui::text::{Line, Span, Text, TextWrap};
 use bmux_tui::text_width::{display_width, truncate_to_display_width};
-use bmux_tui_components::breadcrumbs::{
-    BreadcrumbItem, BreadcrumbsComponent, BreadcrumbsPolicy, BreadcrumbsState,
-};
-use bmux_tui_components::key_hint_bar::{KeyHint, KeyHintBarComponent};
 use bmux_tui_components::labeled_details::{DetailItem, LabelPlacement, LabeledDetailsComponent};
 use bmux_tui_components::modal_frame::{ModalFrame, ModalFrameComponent, ModalSizing, ModalTheme};
 use bmux_tui_components::pane::{Pane, PaneComponent, PaneState};
@@ -26,12 +22,15 @@ use bmux_tui_components::progress_bar::{
     ProgressBarComponent, ProgressBarPolicy, ProgressBarStyles, ProgressBarValue,
 };
 use bmux_tui_components::status_bar::{StatusBarComponent, StatusSegment, StatusSeverity};
-use bmux_tui_components::tab_bar::{TabBarComponent, TabBarPolicy, TabBarState, TabItem};
 use bmux_tui_components::uniform_list::UniformList;
 
-use crate::app::{App, ExecState, MessageLevel, Modal, View};
+use bmux_keyboard::KeyCode;
+use bmux_tui::hit::HitRole;
+
+use crate::app::{App, ExecState, Menu, MessageLevel, Modal, View};
 use crate::backend::{ActionOverride, Backend, BackendMode, CleanPlan, ItemOutcome, PlanItem};
 use crate::format;
+use crate::hits::{Hits, Split, Target};
 use crate::listing::{Lens, SortBy};
 
 pub const ACCENT: Color = Color::Cyan;
@@ -39,6 +38,12 @@ pub const MUTED: Style = Style::new().fg(Color::BrightBlack);
 pub const SELECTED: Style = Style::new().bg(Color::Blue).fg(Color::BrightWhite);
 /// Minimum terminal width at which the explain panel docks to the right instead of a modal.
 const DOCK_EXPLAIN_WIDTH: u16 = 120;
+
+/// `percent` of `width`.
+#[must_use]
+pub fn percent_of(width: u16, percent: u16) -> u16 {
+    u16::try_from(u32::from(width) * u32::from(percent) / 100).unwrap_or(width)
+}
 
 pub const fn rect_local(rect: Rect) -> LocalRect {
     LocalRect::terminal(rect)
@@ -58,30 +63,125 @@ pub const fn row(area: Rect, y: u16) -> Rect {
 
 /// Renders the whole UI.
 pub fn render<B: Backend>(app: &mut App<B>, cx: &mut PaintCx<'_, '_>) {
+    *app.hits.borrow_mut() = Hits::default();
+    app.hit_layer.set(0);
     let full = cx.clip();
     cx.fill(rect_local(full), " ", Style::new());
-    if full.width < 20 || full.height < 6 {
+    if full.width < 20 || full.height < 8 {
         write(cx, row(full, 0), &Line::raw("terminal too small"));
+        app.frame_hits = app.hits.take();
         return;
     }
-    let body = Rect::new(full.x, full.y + 2, full.width, full.height - 4);
-    render_header(app, cx, row(full, 0), row(full, 1));
+    let header_rows = if app.view == View::Files { 3 } else { 2 };
+    let body = Rect::new(
+        full.x,
+        full.y + header_rows,
+        full.width,
+        full.height - header_rows - 2,
+    );
+    render_header(app, cx, full);
     match app.view {
-        View::Dashboard => crate::dashboard::render(app, cx, body),
-        View::Browser if app.tree.is_none() => render_progress(app, cx, body),
-        View::Browser => render_browser(app, cx, body),
+        View::Overview => crate::dashboard::render(app, cx, body),
+        _ if app.tree.is_none() => render_progress(app, cx, body),
+        View::Files => render_browser(app, cx, body),
+        View::Map => app.render_map(cx, body),
+        View::Flame => app.render_flame(cx, body),
+        View::Types => app.render_types(cx, body),
+        View::Age => app.render_age(cx, body),
+        View::Timeline => app.render_timeline(cx, body),
+        View::Review => app.render_review(cx, body),
     }
     render_status(app, cx, row(full, full.height - 2));
     render_hints(app, cx, row(full, full.height - 1));
-    if app.explain_open && app.view == View::Browser && full.width < DOCK_EXPLAIN_WIDTH {
+    let explain_modal =
+        app.explain_open && app.view == View::Files && full.width < DOCK_EXPLAIN_WIDTH;
+    if explain_modal {
         render_explain_modal(app, cx, full);
     }
     if let Some(modal) = app.modal.clone() {
+        app.hit_layer.set(10);
+        app.hit(cx, full, Target::Backdrop, HitRole::Background);
         render_modal(app, &modal, cx, full);
+        app.hit_layer.set(0);
+    }
+    app.frame_hits = app.hits.take();
+}
+
+/// Draws clickable tabs (`label`, `target`, active) from `area.x`; returns where they end.
+fn tabs<B: Backend>(
+    app: &App<B>,
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    items: &[(String, Target, bool)],
+) -> u16 {
+    let mut x = area.x;
+    for (label, target, active) in items {
+        let text = format!(" {label} ");
+        let width = u16::try_from(display_width(&text)).unwrap_or(0);
+        if x + width > area.right() {
+            break;
+        }
+        let style = if *active {
+            Style::new()
+                .bg(ACCENT)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
+        } else if app.hovered(target) {
+            Style::new().bg(Color::Indexed(238)).fg(Color::BrightWhite)
+        } else {
+            Style::new().fg(Color::White)
+        };
+        let rect = Rect::new(x, area.y, width, 1);
+        write(cx, rect, &styled(text, style));
+        app.hit(cx, rect, target.clone(), HitRole::Action);
+        x += width;
+    }
+    x
+}
+
+/// Draws clickable key chips (`key`, what it does, the target clicking it acts on).
+fn chips<B: Backend>(
+    app: &App<B>,
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    items: &[(&str, &str, Option<Target>)],
+) {
+    let mut x = area.x;
+    for (key, desc, target) in items {
+        let width = u16::try_from(display_width(key) + display_width(desc) + 3).unwrap_or(0);
+        if x + width > area.right() {
+            break;
+        }
+        let hovered = target.as_ref().is_some_and(|t| app.hovered(t));
+        let base = if hovered {
+            Style::new().bg(Color::Indexed(238))
+        } else {
+            Style::new()
+        };
+        let rect = Rect::new(x, area.y, width, 1);
+        write(
+            cx,
+            rect,
+            &Line::from_spans(vec![
+                Span::styled(
+                    format!(" {key}"),
+                    base.fg(Color::BrightWhite).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {desc} "), base.fg(Color::BrightBlack)),
+            ]),
+        );
+        if let Some(target) = target {
+            app.hit(cx, rect, target.clone(), HitRole::Action);
+        }
+        x += width;
     }
 }
 
-fn render_header<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, top: Rect, tabs: Rect) {
+/// The header: the title and view bar, the scope's breadcrumbs (and the file list's lens
+/// tabs), and the idle window with what it makes safe.
+#[allow(clippy::too_many_lines)] // three rows, each a few widgets
+fn render_header<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, full: Rect) {
+    let top = row(full, 0);
     let title = format!(" {} ", app.options.title);
     let title_width = u16::try_from(display_width(&title)).unwrap_or(0);
     write(
@@ -95,18 +195,64 @@ fn render_header<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, top: Rect, 
                 .add_modifier(Modifier::BOLD),
         )]),
     );
-    let crumbs_area = Rect::new(
+    // The idle window chip, right-aligned.
+    let safe = app.dashboard.as_deref().and_then(|d| {
+        d.reclaimable
+            .windows
+            .iter()
+            .find(|w| w.safe_after_secs == app.safe_after)
+            .map(|w| w.bytes)
+    });
+    let chip = format!(
+        " idle {} · {} safe ",
+        crate::app::safe_after_label(app.safe_after),
+        safe.map_or_else(|| "…".to_owned(), format::size)
+    );
+    let chip_width = u16::try_from(display_width(&chip)).unwrap_or(0);
+    let tabs_area = Rect::new(
         top.x + title_width + 1,
         top.y,
         top.width.saturating_sub(title_width + 1),
         1,
     );
+    let items: Vec<(String, Target, bool)> = View::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            (
+                format!("{} {}", i + 1, v.label()),
+                Target::View(*v),
+                *v == app.view,
+            )
+        })
+        .collect();
+    let end = tabs(app, cx, tabs_area, &items);
+    if end + chip_width < top.right() {
+        let rect = Rect::new(top.right() - chip_width, top.y, chip_width, 1);
+        let style = if app.hovered(&Target::IdleWindow) {
+            Style::new().bg(Color::Indexed(238)).fg(Color::BrightGreen)
+        } else {
+            Style::new().fg(Color::Green)
+        };
+        write(cx, rect, &styled(chip, style));
+        app.hit(cx, rect, Target::IdleWindow, HitRole::Action);
+    }
+
+    // Second row: where we are.
+    let second = row(full, 1);
+    let info = view_info(app);
+    let info_width = u16::try_from(display_width(&info))
+        .unwrap_or(0)
+        .min(second.width / 2);
+    let crumbs_area = Rect::new(
+        second.x + 1,
+        second.y,
+        second.width.saturating_sub(info_width + 2),
+        1,
+    );
     match (app.view, app.tree.clone()) {
-        (View::Dashboard, _) => write(cx, crumbs_area, &Line::raw("Dashboard")),
-        (View::Browser, Some(tree)) if !app.lens.is_flat() => {
-            render_breadcrumbs(&tree, app.cwd, cx, crumbs_area);
-        }
-        (View::Browser, Some(tree)) => write(
+        (View::Overview, _) => write(cx, crumbs_area, &styled("every indexed folder", MUTED)),
+        (View::Files, Some(tree)) if app.lens.is_flat() => write(
             cx,
             crumbs_area,
             &Line::from_spans(vec![
@@ -121,62 +267,84 @@ fn render_header<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, top: Rect, 
                 Span::styled(format!("across {}", tree.root_path().display()), MUTED),
             ]),
         ),
-        (View::Browser, None) => write(cx, crumbs_area, &Line::raw("waiting for scan data…")),
+        (_, Some(tree)) => render_breadcrumbs(app, &tree, cx, crumbs_area),
+        (_, None) => write(cx, crumbs_area, &styled("waiting for scan data…", MUTED)),
     }
-
-    if app.view != View::Browser {
-        return;
-    }
-    let items: Vec<TabItem<'_>> = Lens::ALL
-        .iter()
-        .map(|l| TabItem::new(l.id(), l.label()).disabled(!l.available()))
-        .collect();
-    let selected = Lens::ALL.iter().position(|l| *l == app.lens);
-    let state = RefCell::new(TabBarState::new(selected));
-    let info = format!(
-        "sort:{}{}  {}  {}{}",
-        app.sort.by.label(),
-        if app.sort.reverse { "↑" } else { "↓" },
-        if app.apparent { "apparent" } else { "disk" },
-        if app.show_hidden { "" } else { "no-hidden  " },
-        if app.filter.is_empty() {
-            String::new()
-        } else {
-            format!("filter:{}", app.filter)
-        },
-    );
-    let info_width = u16::try_from(display_width(&info))
-        .unwrap_or(0)
-        .min(tabs.width / 2);
-    let tabs_area = Rect::new(tabs.x, tabs.y, tabs.width - info_width - 1, 1);
-    cx.paint_component(
-        &TabBarComponent::new("lenses", &items, &state).policy(TabBarPolicy::bare()),
-        tabs_area,
-    );
-    let info_area = Rect::new(tabs.right() - info_width, tabs.y, info_width, 1);
     write(
         cx,
-        info_area,
+        Rect::new(second.right() - info_width, second.y, info_width, 1),
         &styled(
             truncate_to_display_width(&info, usize::from(info_width)),
             MUTED,
         ),
     );
+
+    if app.view != View::Files {
+        return;
+    }
+    let lenses: Vec<(String, Target, bool)> = Lens::ALL
+        .iter()
+        .filter(|l| l.available())
+        .map(|l| (l.label().to_owned(), Target::Lens(*l), *l == app.lens))
+        .collect();
+    tabs(app, cx, row(full, 2), &lenses);
 }
 
-fn render_breadcrumbs(tree: &Tree, cwd: NodeId, cx: &mut PaintCx<'_, '_>, area: Rect) {
-    let mut chain = tree.ancestors(cwd);
+/// What the second header row says on the right, per view.
+fn view_info<B: Backend>(app: &App<B>) -> String {
+    match app.view {
+        View::Files => format!(
+            "sort:{}{}  {}  {}{}",
+            app.sort.by.label(),
+            if app.sort.reverse { "↑" } else { "↓" },
+            if app.apparent { "apparent" } else { "disk" },
+            if app.show_hidden { "" } else { "no-hidden  " },
+            if app.filter.is_empty() {
+                String::new()
+            } else {
+                format!("filter:{}", app.filter)
+            },
+        ),
+        View::Map => format!(
+            "colors: {} (m) · {} (z) · depth {} (d)",
+            app.map.color.label(),
+            if app.map.dense { "dense" } else { "labeled" },
+            app.map.depth
+        ),
+        View::Flame => format!("colors: {} (m)", app.map.color.label()),
+        View::Types | View::Age => app.analysis.as_deref().map_or_else(String::new, |a| {
+            format!(
+                "{} in {} files",
+                format::size(a.total),
+                format::count(a.files)
+            )
+        }),
+        View::Timeline => format!("last {} days (s)", app.timeline.days()),
+        View::Review => {
+            let remembered = app.memory.kept.len() + app.memory.ignored.len();
+            if remembered == 0 {
+                String::new()
+            } else {
+                format!("{remembered} decision(s) remembered")
+            }
+        }
+        View::Overview => String::new(),
+    }
+}
+
+fn render_breadcrumbs<B: Backend>(app: &App<B>, tree: &Tree, cx: &mut PaintCx<'_, '_>, area: Rect) {
+    let mut chain = tree.ancestors(app.cwd);
     chain.reverse();
-    chain.push(cwd);
-    let labels: Vec<(String, String)> = chain
+    chain.push(app.cwd);
+    let labels: Vec<(NodeId, String)> = chain
         .iter()
         .map(|id| {
             let label = if *id == NodeId::ROOT {
-                tree.root_path().display().to_string()
+                crate::dashboard::tilde(tree.root_path())
             } else {
                 tree.name(*id).to_string_lossy().into_owned()
             };
-            (id.raw().to_string(), label)
+            (*id, label)
         })
         .collect();
     // Keep the deepest crumbs when the path is too long.
@@ -186,19 +354,44 @@ fn render_breadcrumbs(tree: &Tree, cwd: NodeId, cx: &mut PaintCx<'_, '_>, area: 
             .iter()
             .map(|(_, l)| display_width(l) + 3)
             .sum::<usize>()
+            + if s > 0 { 2 } else { 0 }
     };
     while start + 1 < labels.len() && total(start) > usize::from(area.width) {
         start += 1;
     }
-    let items: Vec<BreadcrumbItem<'_>> = labels[start..]
-        .iter()
-        .map(|(id, label)| BreadcrumbItem::new(id, label))
-        .collect();
-    let state = Cell::new(BreadcrumbsState::new(Some(items.len().saturating_sub(1))));
-    cx.paint_component(
-        &BreadcrumbsComponent::new("path", &items, &state).policy(BreadcrumbsPolicy::bare()),
-        area,
-    );
+    let mut x = area.x;
+    if start > 0 {
+        write(cx, Rect::new(x, area.y, 2, 1), &styled("… ", MUTED));
+        x += 2;
+    }
+    let last = labels.len() - 1;
+    for (index, (id, label)) in labels.iter().enumerate().skip(start) {
+        let width = u16::try_from(display_width(label)).unwrap_or(0);
+        if x >= area.right() {
+            break;
+        }
+        let target = Target::Dir(tree.path(*id));
+        let style = if index == last {
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else if app.hovered(&target) {
+            Style::new()
+                .fg(Color::BrightWhite)
+                .add_modifier(Modifier::UNDERLINE)
+        } else {
+            Style::new().fg(Color::White)
+        };
+        let rect = Rect::new(x, area.y, width.min(area.right() - x), 1);
+        write(cx, rect, &styled(label.clone(), style));
+        if index != last {
+            app.hit(cx, rect, target, HitRole::Action);
+            write(
+                cx,
+                Rect::new(rect.right(), area.y, 3, 1),
+                &styled(" › ", MUTED),
+            );
+        }
+        x = rect.right() + 3;
+    }
 }
 
 /// Which optional columns fit.
@@ -217,7 +410,7 @@ impl Columns {
     const SIZE: u16 = 11;
     const BAR: u16 = 12;
     const PCT: u16 = 7;
-    const ITEMS: u16 = 9;
+    const ITEMS: u16 = 11;
     const MTIME: u16 = 11;
     const CLASS: u16 = 23;
 
@@ -272,7 +465,8 @@ impl Columns {
 fn render_browser<B: Backend>(app: &mut App<B>, cx: &mut PaintCx<'_, '_>, body: Rect) {
     let docked = app.explain_open && body.width >= DOCK_EXPLAIN_WIDTH;
     let (list_area, explain_area) = if docked {
-        let panel = (body.width * 2 / 5).min(60);
+        let panel = body.width - percent_of(body.width, app.splits.explain);
+        let panel = panel.clamp(30, body.width - 40);
         (
             Rect::new(body.x, body.y, body.width - panel, body.height),
             Some(Rect::new(body.right() - panel, body.y, panel, body.height)),
@@ -339,7 +533,10 @@ fn render_browser<B: Backend>(app: &mut App<B>, cx: &mut PaintCx<'_, '_>, body: 
             &mut rows,
             cx,
             |index, area, selected, cx| {
-                ctx.paint(listing[index], area, selected, cx);
+                let target = Target::Row(index);
+                let hovered = !selected && ctx.app.hovered(&target);
+                ctx.paint(listing[index], area, selected, hovered, cx);
+                ctx.app.hit(cx, area, target, HitRole::ListItem);
             },
         );
     }
@@ -354,6 +551,12 @@ fn render_browser<B: Backend>(app: &mut App<B>, cx: &mut PaintCx<'_, '_>, body: 
             TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::None),
         );
         cx.paint_component(&pane, area);
+        app.hit(
+            cx,
+            Rect::new(area.x, area.y, 1, area.height),
+            Target::Split(Split::Explain, body),
+            HitRole::ResizeHandle,
+        );
     }
 }
 
@@ -379,7 +582,7 @@ fn render_column_header<B: Backend>(
         parts.push(format!("{:>6} ", "%"));
     }
     if cols.items {
-        parts.push(format!("{:>8} ", format!("{}Items", arrow(SortBy::Items))));
+        parts.push(format!("{:>10} ", format!("{}Items", arrow(SortBy::Items))));
     }
     if cols.mtime {
         parts.push(format!(
@@ -397,6 +600,36 @@ fn render_column_header<B: Backend>(
     parts.push(format!("{}Name", arrow(SortBy::Name)));
     let text = parts.concat();
     write(cx, area, &styled(text, style));
+    // Each column title sorts by it.
+    let mut x = area.x;
+    let mut column = |width: u16, by: Option<SortBy>| {
+        if let Some(by) = by {
+            app.hit(
+                cx,
+                Rect::new(x, area.y, width.min(area.right().saturating_sub(x)), 1),
+                Target::Sort(by),
+                HitRole::Action,
+            );
+        }
+        x = x.saturating_add(width);
+    };
+    column(Columns::MARK + Columns::SIZE, Some(SortBy::Size));
+    if cols.bar {
+        column(Columns::BAR, None);
+    }
+    if cols.pct {
+        column(Columns::PCT, None);
+    }
+    if cols.items {
+        column(Columns::ITEMS, Some(SortBy::Items));
+    }
+    if cols.mtime {
+        column(Columns::MTIME, Some(SortBy::Mtime));
+    }
+    if cols.class {
+        column(Columns::CLASS, Some(SortBy::Score));
+    }
+    column(u16::MAX, Some(SortBy::Name));
 }
 
 struct RowCtx<'a, B: Backend> {
@@ -409,13 +642,26 @@ struct RowCtx<'a, B: Backend> {
 
 impl<B: Backend> RowCtx<'_, B> {
     #[allow(clippy::too_many_lines)] // one row, column by column
-    fn paint(&self, id: NodeId, area: Rect, selected: bool, cx: &mut PaintCx<'_, '_>) {
+    fn paint(
+        &self,
+        id: NodeId,
+        area: Rect,
+        selected: bool,
+        hovered: bool,
+        cx: &mut PaintCx<'_, '_>,
+    ) {
         let tree = self.tree;
         let app = self.app;
         let mode = app.size_mode();
         let info = tree.info(id);
         let size = tree.size(id, mode);
-        let base = if selected { SELECTED } else { Style::new() };
+        let base = if selected {
+            SELECTED
+        } else if hovered {
+            Style::new().bg(Color::Indexed(236))
+        } else {
+            Style::new()
+        };
         cx.fill(rect_local(area), " ", base);
 
         let path = tree.path(id);
@@ -489,7 +735,7 @@ impl<B: Backend> RowCtx<'_, B> {
                 cx,
                 &mut x,
                 Columns::ITEMS,
-                vec![Span::raw(format!("{:>8} ", format::count(info.items)))],
+                vec![Span::raw(format!("{:>10} ", format::count(info.items)))],
             );
         }
         if self.cols.mtime {
@@ -776,15 +1022,21 @@ fn render_modal<B: Backend>(app: &App<B>, modal: &Modal, cx: &mut PaintCx<'_, '_
             let scroll = (*scroll).min(lines.len().saturating_sub(1));
             paint_text_modal(cx, full, frame, lines, scroll);
         }
+        Modal::WindowPicker { cursor } => render_window_picker(app, *cursor, cx, full),
         Modal::PlanPending { paths, .. } => {
             let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             #[allow(clippy::cast_possible_truncation)] // modulo keeps it tiny
             let frame_char = spinner[(app.tick % spinner.len() as u64) as usize];
+            let what = if app.safe_plan {
+                format!(
+                    "finding what is safe to clean when idle {}…",
+                    crate::app::safe_after_label(app.safe_after)
+                )
+            } else {
+                format!("building clean plan for {} item(s)…", paths.len())
+            };
             let lines = vec![
-                Line::raw(format!(
-                    "{frame_char} building clean plan for {} item(s)…",
-                    paths.len()
-                )),
+                Line::raw(format!("{frame_char} {what}")),
                 Line::default(),
                 styled("esc to cancel", MUTED),
             ];
@@ -797,24 +1049,245 @@ fn render_modal<B: Backend>(app: &App<B>, modal: &Modal, cx: &mut PaintCx<'_, '_
             excluded,
             ..
         } => {
-            let window = app
-                .safe_plan
-                .map(|_| crate::app::safe_after_label(app.safe_after));
-            render_plan_review(plan, action, *cursor, excluded, window.as_deref(), cx, full);
+            let window = app.safe_plan.then(|| safe_window_header(app));
+            render_plan_review(
+                app,
+                plan,
+                action,
+                *cursor,
+                excluded,
+                window.as_ref(),
+                cx,
+                full,
+            );
         }
         Modal::Execution(exec) => render_execution(exec, cx, full),
+        Modal::Menu(menu) => render_menu(app, menu, cx, full),
     }
+}
+
+/// The context menu, next to where it was opened.
+fn render_menu<B: Backend>(app: &App<B>, menu: &Menu, cx: &mut PaintCx<'_, '_>, full: Rect) {
+    let label_width = menu
+        .items
+        .iter()
+        .map(|i| display_width(i.label()))
+        .max()
+        .unwrap_or(10)
+        .max(display_width(&crate::dashboard::tilde(&menu.path)).min(40));
+    let width = u16::try_from(label_width + 4).unwrap_or(40).min(full.width);
+    let height = u16::try_from(menu.items.len() + 3)
+        .unwrap_or(10)
+        .min(full.height);
+    let x = menu.at.0.min(full.right().saturating_sub(width));
+    let y = (menu.at.1 + 1).min(full.bottom().saturating_sub(height));
+    let area = Rect::new(x, y, width, height);
+    let frame = Style::new().bg(Color::Indexed(236)).fg(Color::BrightBlack);
+    cx.fill(rect_local(area), " ", frame);
+    // Border.
+    for dx in 0..width {
+        let ch = |first: &'static str, last: &'static str| {
+            if dx == 0 {
+                first
+            } else if dx == width - 1 {
+                last
+            } else {
+                "─"
+            }
+        };
+        cx.set_cell(i32::from(x + dx), i64::from(y), ch("╭", "╮"), frame);
+        cx.set_cell(
+            i32::from(x + dx),
+            i64::from(y + height - 1),
+            ch("╰", "╯"),
+            frame,
+        );
+    }
+    for dy in 1..height - 1 {
+        cx.set_cell(i32::from(x), i64::from(y + dy), "│", frame);
+        cx.set_cell(i32::from(x + width - 1), i64::from(y + dy), "│", frame);
+    }
+    let inner = Rect::new(x + 1, y + 1, width - 2, height - 2);
+    write(
+        cx,
+        row(inner, 0),
+        &styled(
+            format!(
+                " {}",
+                format::truncate_left(
+                    &crate::dashboard::tilde(&menu.path),
+                    usize::from(inner.width) - 1
+                )
+            ),
+            frame.fg(Color::BrightBlack).add_modifier(Modifier::BOLD),
+        ),
+    );
+    for (index, item) in menu.items.iter().enumerate() {
+        let rect = row(inner, 1 + u16::try_from(index).unwrap_or(0));
+        let target = Target::MenuItem(index);
+        let style = if index == menu.cursor || app.hovered(&target) {
+            Style::new().bg(ACCENT).fg(Color::Black)
+        } else {
+            Style::new().bg(Color::Indexed(236)).fg(Color::BrightWhite)
+        };
+        cx.fill(rect_local(rect), " ", style);
+        write(cx, rect, &styled(format!(" {}", item.label()), style));
+        app.hit(cx, rect, target, HitRole::Action);
+    }
+}
+
+/// The idle window of a clean-safe review, with what the next shorter and longer windows
+/// would clean (from the dashboard's [`bclean_model::ReclaimSummary::windows`]).
+struct SafeWindowHeader {
+    label: String,
+    shorter: Option<(String, u64)>,
+    longer: Option<(String, u64)>,
+}
+
+fn safe_window_header<B: Backend>(app: &App<B>) -> SafeWindowHeader {
+    let steps = bclean_model::SAFE_AFTER_STEPS;
+    let index = steps.iter().position(|s| *s == app.safe_after);
+    let total = |step: Option<u64>| {
+        let windows = &app.dashboard.as_deref()?.reclaimable.windows;
+        let total = windows.iter().find(|w| w.safe_after_secs == step)?;
+        Some((crate::app::safe_after_label(step), total.bytes))
+    };
+    SafeWindowHeader {
+        label: crate::app::safe_after_label(app.safe_after),
+        shorter: index.and_then(|i| steps.get(i + 1)).and_then(|s| total(*s)),
+        longer: index
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| total(steps[i])),
+    }
+}
+
+/// The idle-window picker: every window with what "clean safe" would take at it.
+fn render_window_picker<B: Backend>(
+    app: &App<B>,
+    cursor: usize,
+    cx: &mut PaintCx<'_, '_>,
+    full: Rect,
+) {
+    let steps = bclean_model::SAFE_AFTER_STEPS;
+    let windows = app
+        .dashboard
+        .as_deref()
+        .map(|d| d.reclaimable.windows.as_slice())
+        .unwrap_or_default();
+    let mut lines = vec![
+        styled(
+            "Count as safe what has been idle at least…",
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::default(),
+    ];
+    for (index, step) in steps.iter().enumerate() {
+        let total = windows.iter().find(|w| w.safe_after_secs == *step);
+        let current = *step == app.safe_after;
+        let label = match step {
+            None => "per rule (30d for projects)".to_owned(),
+            Some(_) => crate::app::safe_after_label(*step),
+        };
+        let amount = total.map_or_else(
+            || "…".to_owned(),
+            |t| {
+                format!(
+                    "{:>10}  {:>5} item{}",
+                    format::size(t.bytes),
+                    format::count(t.items),
+                    if t.items == 1 { "" } else { "s" }
+                )
+            },
+        );
+        let text = format!(
+            "{} {:<28}{amount}{}",
+            if index == cursor { "›" } else { " " },
+            label,
+            if current { "   (current)" } else { "" }
+        );
+        let style = if index == cursor {
+            SELECTED
+        } else if app.hovered(&Target::PickerRow(index)) {
+            Style::new().bg(Color::Indexed(238))
+        } else if total.is_some_and(|t| t.bytes > 0) {
+            Style::new().fg(Color::Green)
+        } else {
+            Style::new()
+        };
+        lines.push(styled(text, style));
+    }
+    lines.push(Line::default());
+    lines.push(styled(
+        "↑↓ choose · enter set · c set and review what it cleans · esc cancel",
+        MUTED,
+    ));
+    let height = u16::try_from(lines.len() + 2).unwrap_or(16);
+    let frame = modal_frame("Safe when idle", Size::new(72, height));
+    let content = frame.content_area(full);
+    paint_text_modal(cx, full, frame, lines, 0);
+    for index in 0..steps.len() {
+        let y = content.y + 2 + u16::try_from(index).unwrap_or(0);
+        if y < content.bottom() {
+            app.hit(
+                cx,
+                Rect::new(content.x, y, content.width, 1),
+                Target::PickerRow(index),
+                HitRole::ListItem,
+            );
+        }
+    }
+}
+
+/// The review's first row: the action, and for a clean-safe review its idle window with
+/// what the neighboring windows would clean.
+fn review_header(action: &ActionOverride, safe_window: Option<&SafeWindowHeader>) -> Line {
+    let mut header = vec![
+        Span::styled("action: ", MUTED),
+        Span::styled(
+            match action {
+                ActionOverride::RuleDefault => "per-rule default".to_owned(),
+                ActionOverride::Force(spec) => format!("force {}", format::action(spec)),
+            },
+            Style::new()
+                .fg(Color::BrightYellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  (a to change)", MUTED),
+    ];
+    if let Some(window) = safe_window {
+        header.extend([
+            Span::styled("    safe when idle ", MUTED),
+            Span::styled(
+                window.label.clone(),
+                Style::new()
+                    .fg(Color::BrightYellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        let mut hints = Vec::new();
+        if let Some((label, bytes)) = &window.shorter {
+            hints.push(format!("i {label} → {}", format::size(*bytes)));
+        }
+        if let Some((label, bytes)) = &window.longer {
+            hints.push(format!("I {label} → {}", format::size(*bytes)));
+        }
+        if !hints.is_empty() {
+            header.push(Span::styled(format!("  ({})", hints.join(" · ")), MUTED));
+        }
+    }
+    Line::from_spans(header)
 }
 
 /// The plan review: a summary, the item list (cursor, checkbox, size, action, path), the
 /// highlighted item's details in full, and the keys.
-#[allow(clippy::too_many_arguments)] // the review's state, plus where to paint it
-fn render_plan_review(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // the review's state and rows
+fn render_plan_review<B: Backend>(
+    app: &App<B>,
     plan: &CleanPlan,
     action: &ActionOverride,
     cursor: usize,
     excluded: &BTreeSet<PathBuf>,
-    safe_window: Option<&str>,
+    safe_window: Option<&SafeWindowHeader>,
     cx: &mut PaintCx<'_, '_>,
     full: Rect,
 ) {
@@ -848,32 +1321,20 @@ fn render_plan_review(
         return;
     }
     let width = usize::from(area.width);
-    let mut header = vec![
-        Span::styled("action: ", MUTED),
-        Span::styled(
-            match action {
-                ActionOverride::RuleDefault => "per-rule default".to_owned(),
-                ActionOverride::Force(spec) => format!("force {}", format::action(spec)),
+    write(cx, row(area, 0), &review_header(action, safe_window));
+    if plan.items.is_empty() {
+        let text = safe_window.map_or_else(
+            || "nothing to clean".to_owned(),
+            |w| {
+                format!(
+                    "nothing is safe to clean when idle {} — i/I for another window, esc to close",
+                    w.label
+                )
             },
-            Style::new()
-                .fg(Color::BrightYellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  (a to change)", MUTED),
-    ];
-    if let Some(window) = safe_window {
-        header.extend([
-            Span::styled("    safe when idle ", MUTED),
-            Span::styled(
-                window.to_owned(),
-                Style::new()
-                    .fg(Color::BrightYellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  (i/I to change)", MUTED),
-        ]);
+        );
+        write(cx, row(area, 2), &styled(format!("  {text}"), MUTED));
+        return;
     }
-    write(cx, row(area, 0), &Line::from_spans(header));
 
     // Rows: summary, blank, list, separator, details, keys.
     let details_height = (area.height / 3).clamp(5, 10);
@@ -896,13 +1357,21 @@ fn render_plan_review(
     {
         let y = list_top + u16::try_from(offset).unwrap_or(u16::MAX);
         let selected = index == cursor;
-        let base = if selected { SELECTED } else { Style::new() };
+        let target = Target::PlanRow(index);
+        let base = if selected {
+            SELECTED
+        } else if app.hovered(&target) {
+            Style::new().bg(Color::Indexed(237))
+        } else {
+            Style::new()
+        };
         cx.fill(rect_local(row(area, y)), " ", base);
         write(
             cx,
             row(area, y),
             &plan_row(item, selected, excluded.contains(&item.path), width),
         );
+        app.hit(cx, row(area, y), target, HitRole::ListItem);
     }
     if len == 0 {
         write(cx, row(area, list_top), &styled("(empty plan)", MUTED));
@@ -921,7 +1390,23 @@ fn render_plan_review(
             write(cx, row(area, y), line);
         }
     }
-    write(cx, row(area, area.height - 1), &plan_keys());
+    chips(
+        app,
+        cx,
+        row(area, area.height - 1),
+        &[
+            ("enter", "clean", Some(Target::code(KeyCode::Enter))),
+            ("t", "dry run", Some(Target::char('t'))),
+            (
+                "space",
+                "include/leave out",
+                Some(Target::code(KeyCode::Space)),
+            ),
+            ("A", "all/none", Some(Target::char('A'))),
+            ("a", "action", Some(Target::char('a'))),
+            ("esc", "cancel", Some(Target::code(KeyCode::Escape))),
+        ],
+    );
 }
 
 /// The rule above the details, with the cursor's position when the list scrolls.
@@ -1008,28 +1493,6 @@ fn plan_details(item: &PlanItem, left_out: bool, width: u16) -> Vec<Line> {
         .item_spacing(false)
         .label_placement(LabelPlacement::Beside)
         .lines(width.max(10))
-}
-
-/// Keys of the plan review.
-fn plan_keys() -> Line {
-    let key = |k: &str| Span::styled(k.to_owned(), Style::new().add_modifier(Modifier::BOLD));
-    let hint = |h: &str| Span::styled(h.to_owned(), MUTED);
-    Line::from_spans(vec![
-        key("↑↓"),
-        hint(" move  "),
-        key("space"),
-        hint(" include/leave out  "),
-        key("A"),
-        hint(" all/none  "),
-        key("enter"),
-        hint(" clean  "),
-        key("t"),
-        hint(" dry run  "),
-        key("a"),
-        hint(" action  "),
-        key("esc"),
-        hint(" cancel"),
-    ])
 }
 
 #[allow(clippy::too_many_lines)] // progress, report, and item log in one modal
@@ -1170,10 +1633,51 @@ fn render_execution(exec: &ExecState, cx: &mut PaintCx<'_, '_>, full: Rect) {
     );
 }
 
+#[allow(clippy::too_many_lines)] // the key reference, as data
 fn help_lines() -> Vec<Line> {
-    let sections: [(&str, &[(&str, &str)]); 6] = [
+    let sections: [(&str, &[(&str, &str)]); 12] = [
         (
-            "Navigate",
+            "Views",
+            &[
+                (
+                    "1 … 8 / [ ]",
+                    "overview, files, map, types, age, flame, timeline, review",
+                ),
+                (
+                    "",
+                    "every view but the overview shows the same folder (the scope)",
+                ),
+                (
+                    "i (most views)",
+                    "choose the idle window \"safe\" is judged at",
+                ),
+            ],
+        ),
+        (
+            "Mouse",
+            &[
+                (
+                    "click",
+                    "select; tabs, breadcrumbs, key hints and buttons act",
+                ),
+                ("double-click", "open / zoom into it"),
+                (
+                    "right-click",
+                    "actions for it: show, zoom, mark, clean, reveal, keep…",
+                ),
+                (
+                    "wheel",
+                    "scroll lists; zoom the map and flame chart; timeline span",
+                ),
+                ("drag", "panel dividers; a range on the timeline"),
+                (
+                    "shift / ctrl-click",
+                    "mark a range / toggle one row (files)",
+                ),
+            ],
+        ),
+        (
+            "Files: navigate",
             &[
                 ("↑ ↓ / k j", "move"),
                 ("PgUp PgDn / ^u ^d", "page"),
@@ -1184,7 +1688,7 @@ fn help_lines() -> Vec<Line> {
             ],
         ),
         (
-            "View",
+            "Files: view",
             &[
                 (
                     "s n c m o",
@@ -1192,9 +1696,8 @@ fn help_lines() -> Vec<Line> {
                 ),
                 ("a", "toggle disk (allocated) / apparent size"),
                 (".", "toggle hidden files"),
-                ("tab / 1-4", "lens: all, ephemeral, stale, reclaimable"),
+                ("tab", "lens: all, ephemeral, stale, reclaimable"),
                 ("i", "explain selected item"),
-                ("D", "dashboard"),
                 ("esc", "clear a dashboard kind/ecosystem filter"),
                 ("r", "rescan current directory"),
             ],
@@ -1205,11 +1708,15 @@ fn help_lines() -> Vec<Line> {
                 ("space", "mark / unmark (moves down)"),
                 ("x", "clear all marks"),
                 ("p", "plan for marked items (or the selected one)"),
-                ("d", "delete selected (plan preview first)"),
+                ("d", "delete selected (files; plan preview first)"),
+                (
+                    "c",
+                    "clean what is safe (overview: everywhere; other views: the scope)",
+                ),
             ],
         ),
         (
-            "Dashboard",
+            "Overview",
             &[
                 ("tab / shift-tab", "next / previous panel"),
                 (
@@ -1220,14 +1727,56 @@ fn help_lines() -> Vec<Line> {
                     "space",
                     "mark a candidate, or a project's reclaimable items",
                 ),
-                ("c", "clean everything safe (plan preview first)"),
-                (
-                    "i / I",
-                    "safe once idle shorter / longer (per rule, 7d … 15m, any time)",
-                ),
-                ("p", "plan for marked items (or the selected row)"),
+                ("I", "step to a longer idle window"),
                 ("v / w", "group by kind or ecosystem / growth 24h or 7d"),
-                ("b / esc", "back to the browser"),
+            ],
+        ),
+        (
+            "Map and flame chart",
+            &[
+                (
+                    "arrows / hjkl",
+                    "move between tiles (flame: parent, child, siblings)",
+                ),
+                ("enter / ⌫ -", "zoom in / out"),
+                ("m", "color by status, file type, kind, age"),
+                ("z / d", "labeled tiles or dense cushions / depth (map)"),
+                ("o", "show the selection in files"),
+            ],
+        ),
+        (
+            "Types",
+            &[
+                ("tab ← →", "type list / its largest files"),
+                ("g", "by extension or by family"),
+                ("M", "light this extension on the map"),
+            ],
+        ),
+        (
+            "Age",
+            &[
+                ("← → / ↑ ↓", "age bucket / folder"),
+                ("tab", "the cell's largest files"),
+                ("enter", "zoom into the folder"),
+            ],
+        ),
+        (
+            "Timeline",
+            &[
+                ("← →", "move in time (the readout shows what changed)"),
+                ("s / S", "span: 7, 30, 90, 365 days"),
+                ("enter", "zoom into what grew most"),
+            ],
+        ),
+        (
+            "Review",
+            &[
+                ("c / k / x / s", "clean / keep 30 days / never ask / skip"),
+                (
+                    "a",
+                    "everything reclaimable, not only what needs a decision",
+                ),
+                ("enter", "show in files"),
             ],
         ),
         (
@@ -1236,9 +1785,9 @@ fn help_lines() -> Vec<Line> {
                 ("enter / y", "execute"),
                 ("t", "dry run"),
                 ("a", "cycle action: rule default / trash / delete"),
+                ("? / q / ^c", "this help / quit"),
             ],
         ),
-        ("General", &[("?", "this help"), ("q / ^c", "quit")]),
     ];
     let mut lines = Vec::new();
     for (title, keys) in sections {
@@ -1342,18 +1891,23 @@ fn render_progress<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, body: Rec
 #[allow(clippy::too_many_lines)] // three sequential sections
 fn render_status<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, area: Rect) {
     let mode = app.size_mode();
-    let left_text = app.tree.as_deref().map_or_else(String::new, |tree| {
-        let dir = if app.lens.is_flat() {
-            NodeId::ROOT
-        } else {
-            app.cwd
-        };
-        format!(
-            "{} in {} items",
-            format::size(tree.size(dir, mode)),
-            format::count(tree.info(dir).items)
-        )
-    });
+    // The browser's directory total means nothing on the dashboard.
+    let left_text = app
+        .tree
+        .as_deref()
+        .filter(|_| app.view != View::Overview)
+        .map_or_else(String::new, |tree| {
+            let dir = if app.lens.is_flat() {
+                NodeId::ROOT
+            } else {
+                app.cwd
+            };
+            format!(
+                "{} in {} items",
+                format::size(tree.size(dir, mode)),
+                format::count(tree.info(dir).items)
+            )
+        });
     let marked_text = (!app.marked.is_empty()).then(|| {
         format!(
             "{} marked ({})",
@@ -1423,50 +1977,93 @@ fn render_status<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, area: Rect)
     );
 }
 
+#[allow(clippy::too_many_lines)] // one hint list per view
 fn render_hints<B: Backend>(app: &App<B>, cx: &mut PaintCx<'_, '_>, area: Rect) {
-    const BROWSER: &[KeyHint<'static>] = &[
-        KeyHint::new("↑↓", "move"),
-        KeyHint::new("→", "open"),
-        KeyHint::new("←", "up"),
-        KeyHint::new("space", "mark"),
-        KeyHint::new("p", "plan"),
-        KeyHint::new("d", "delete"),
-        KeyHint::new("i", "explain"),
-        KeyHint::new("tab", "lens"),
-        KeyHint::new("s/n/c/m/o", "sort"),
-        KeyHint::new("/", "filter"),
-        KeyHint::new("D", "dashboard"),
-        KeyHint::new("?", "help"),
-        KeyHint::new("q", "quit"),
-    ];
-    const DASHBOARD: &[KeyHint<'static>] = &[
-        KeyHint::new("tab", "panel"),
-        KeyHint::new("↑↓", "select"),
-        KeyHint::new("enter", "open"),
-        KeyHint::new("space", "mark"),
-        KeyHint::new("c", "clean safe"),
-        KeyHint::new("i/I", "safe window"),
-        KeyHint::new("p", "plan"),
-        KeyHint::new("v", "kind/ecosystem"),
-        KeyHint::new("w", "24h/7d"),
-        KeyHint::new("b", "browser"),
-        KeyHint::new("?", "help"),
-        KeyHint::new("q", "quit"),
-    ];
-    const FILTER: &[KeyHint<'static>] = &[
-        KeyHint::new("type", "filter"),
-        KeyHint::new("enter", "keep"),
-        KeyHint::new("esc", "clear"),
-        KeyHint::new("↑↓", "move"),
-    ];
-    let hints = if app.filter_editing {
-        FILTER
-    } else if app.view == View::Dashboard {
-        DASHBOARD
+    let c = |ch: char| Some(Target::char(ch));
+    let k = |code: KeyCode| Some(Target::code(code));
+    let hints: Vec<(&str, &str, Option<Target>)> = if app.filter_editing {
+        vec![
+            ("type", "filter", None),
+            ("enter", "keep", k(KeyCode::Enter)),
+            ("esc", "clear", k(KeyCode::Escape)),
+            ("↑↓", "move", None),
+        ]
     } else {
-        BROWSER
+        let mut hints = match app.view {
+            View::Files => vec![
+                ("→", "open", k(KeyCode::Right)),
+                ("←", "up", k(KeyCode::Left)),
+                ("space", "mark", k(KeyCode::Space)),
+                ("p", "plan", c('p')),
+                ("d", "delete", c('d')),
+                ("i", "explain", c('i')),
+                ("tab", "lens", k(KeyCode::Tab)),
+                ("s/n/c/m/o", "sort", None),
+                ("/", "filter", c('/')),
+            ],
+            View::Overview => vec![
+                ("c", "clean safe", c('c')),
+                ("i", "idle window", c('i')),
+                ("tab", "panel", k(KeyCode::Tab)),
+                ("enter", "open", k(KeyCode::Enter)),
+                ("space", "mark", k(KeyCode::Space)),
+                ("p", "plan marked", c('p')),
+            ],
+            View::Map | View::Flame => {
+                let mut hints = vec![
+                    ("enter", "zoom in", k(KeyCode::Enter)),
+                    ("⌫", "zoom out", k(KeyCode::Backspace)),
+                    ("m", "colors", c('m')),
+                ];
+                if app.view == View::Map {
+                    hints.extend([("z", "style", c('z')), ("d", "depth", c('d'))]);
+                }
+                hints.extend([
+                    ("c", "clean safe here", c('c')),
+                    ("space", "mark", k(KeyCode::Space)),
+                    ("p", "plan", c('p')),
+                ]);
+                hints
+            }
+            View::Types => vec![
+                ("tab", "files", k(KeyCode::Tab)),
+                ("g", "group", c('g')),
+                ("M", "show on map", c('M')),
+                ("enter", "open", k(KeyCode::Enter)),
+                ("⌫", "up", k(KeyCode::Backspace)),
+                ("c", "clean safe here", c('c')),
+            ],
+            View::Age => vec![
+                ("←→", "age", None),
+                ("tab", "files", k(KeyCode::Tab)),
+                ("enter", "zoom in", k(KeyCode::Enter)),
+                ("⌫", "up", k(KeyCode::Backspace)),
+                ("c", "clean safe here", c('c')),
+            ],
+            View::Timeline => vec![
+                ("←→", "move", None),
+                ("s", "span", c('s')),
+                ("enter", "zoom into grower", k(KeyCode::Enter)),
+                ("⌫", "up", k(KeyCode::Backspace)),
+                ("esc", "clear range", k(KeyCode::Escape)),
+            ],
+            View::Review => vec![
+                ("c", "clean", c('c')),
+                ("k", "keep", c('k')),
+                ("x", "never ask", c('x')),
+                ("s", "skip", c('s')),
+                ("a", "everything", c('a')),
+                ("enter", "show", k(KeyCode::Enter)),
+            ],
+        };
+        hints.extend([
+            ("1-8", "views", None),
+            ("?", "help", c('?')),
+            ("q", "quit", c('q')),
+        ]);
+        hints
     };
-    cx.paint_component(&KeyHintBarComponent::new("hints", hints), area);
+    chips(app, cx, area, &hints);
 }
 
 #[cfg(test)]

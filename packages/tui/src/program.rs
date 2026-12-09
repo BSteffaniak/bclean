@@ -32,6 +32,14 @@ pub enum TuiError {
 pub struct TuiExit {
     /// Paths still marked at exit (top-level only).
     pub marked: Vec<std::path::PathBuf>,
+    /// The clean-safe idle window last chosen (see [`crate::TuiOptions::safe_after`]).
+    pub safe_after: Option<u64>,
+    /// The view shown last.
+    pub view: crate::View,
+    /// Map and flame chart settings.
+    pub map: crate::MapState,
+    /// Review decisions.
+    pub review: crate::ReviewMemory,
 }
 
 /// Runtime message type.
@@ -171,7 +179,17 @@ async fn run_in_terminal<B: Backend>(
         Ok(output) => {
             let marked =
                 crate::listing::top_level_paths(output.program.app.marked().iter().cloned());
-            Ok(TuiExit { marked })
+            let app = &output.program.app;
+            let mut map = app.map_state().clone();
+            map.selected = None;
+            map.highlight = None;
+            Ok(TuiExit {
+                marked,
+                safe_after: app.safe_after(),
+                view: app.view(),
+                map,
+                review: app.review_memory().clone(),
+            })
         }
         Err(
             RuntimeError::Program {
