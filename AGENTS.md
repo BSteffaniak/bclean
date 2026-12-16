@@ -10,7 +10,7 @@ See `docs/PLAN.md` for the architecture.
 - **Rust lint**: `cargo clippy --all-targets -- -D warnings` (zero warnings is REQUIRED)
 - **Cross-platform lint**: `nix develop --command scripts/cross-check.sh` (macOS, Linux, Windows)
 - **Unused deps**: `cargo machete --with-metadata` (zero findings is REQUIRED)
-- **Format**: `cargo fmt` (Rust) for ALL packages in the workspace; `taplo fmt` for TOML
+- **Format**: `clippier fmt` from the repository root
 - **Install globally**: `cargo install --path packages/bclean`
 - **Benchmarks**: `scripts/bench.sh` (compares against ncdu/gdu/dua via hyperfine)
 
