@@ -1186,9 +1186,22 @@ fn the_explain_panel_docks_resizes_and_falls_back_to_a_modal() {
         Point::new(10, area.y),
     )));
     let _ = render_to_text(&mut app, 140, 24);
-    // (The panel's new share of the width may round down by a cell.)
-    let x = divider(&app).expect("still docked").x;
-    assert!((40..=41).contains(&x), "{x}");
+    assert_eq!(divider(&app).map(|area| area.x), Some(40));
+    // Dropped between both minimums, it lands on the dropped column.
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Down(MouseButton::Left),
+        Point::new(40, area.y),
+    )));
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Drag(MouseButton::Left),
+        Point::new(77, area.y),
+    )));
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Up(MouseButton::Left),
+        Point::new(77, area.y),
+    )));
+    let _ = render_to_text(&mut app, 140, 24);
+    assert_eq!(divider(&app).map(|area| area.x), Some(77));
     // Narrower than 120 columns it is a modal, without a divider.
     let narrow = render_to_text(&mut app, 100, 24).join("\n");
     assert!(narrow.contains("i/esc to close"), "{narrow}");
