@@ -18,7 +18,7 @@ use bmux_tui::text_width::{display_width, truncate_to_display_width};
 use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles};
 use bmux_tui_components::sparkline::{SparklineComponent, SparklinePolicy, SparklineStyles};
 
-use crate::app::App;
+use crate::app::{App, PanelKey};
 use crate::backend::Backend;
 use crate::format;
 use crate::hits::{Split, Target};
@@ -219,25 +219,29 @@ fn render_wide<B: Backend>(
 
     let remaining = body.bottom().saturating_sub(y);
     let bottom_height = if remaining >= 20 { 6 } else { 0 };
-    let lists = take(&mut y, remaining - bottom_height);
-    let left_width = crate::render::percent_of(lists.width, app.splits.overview);
-    let (left, right) = split(lists, left_width);
-    items_panel(app, summary, state, cx, left);
-    projects_panel(app, summary, state, cx, right);
-    let mut divider = Rect::new(right.x, lists.y, 1, lists.height);
-    if bottom_height > 0 {
-        let bottom = take(&mut y, bottom_height);
-        let (left, right) = split(bottom, left_width);
-        growth_panel(app, summary, state, cx, left);
-        activity_panel(summary, cx, right);
-        divider.height += bottom.height;
-    }
-    app.hit(
-        cx,
-        divider,
-        Target::Split(Split::Overview, lists),
-        HitRole::ResizeHandle,
+    // Two resizable columns: largest items over growth, projects over activity.
+    let columns = take(&mut y, remaining);
+    let arrangement = app.splits.overview.arrange(columns);
+    let column = |key| {
+        arrangement
+            .panel(&key)
+            .map(|placed| placed.rect)
+            .unwrap_or_default()
+    };
+    let (left, right) = (
+        column(PanelKey::OverviewLeft),
+        column(PanelKey::OverviewRight),
     );
+    let lists_height = columns.height - bottom_height;
+    let top = |area: Rect| Rect::new(area.x, area.y, area.width, lists_height);
+    let bottom = |area: Rect| Rect::new(area.x, area.y + lists_height, area.width, bottom_height);
+    items_panel(app, summary, state, cx, top(left));
+    projects_panel(app, summary, state, cx, top(right));
+    if bottom_height > 0 {
+        growth_panel(app, summary, state, cx, bottom(left));
+        activity_panel(summary, cx, bottom(right));
+    }
+    app.split_hits(cx, Split::Overview, columns, &arrangement);
 }
 
 fn render_narrow<B: Backend>(

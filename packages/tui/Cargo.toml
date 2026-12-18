@@ -22,6 +22,7 @@ bmux_tui_components = { workspace = true, features = [
     "labeled-details",
     "modal-frame",
     "pane",
+    "panel-layout",
     "progress-bar",
     "sparkline",
     "status-bar",

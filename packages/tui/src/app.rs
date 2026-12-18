@@ -18,6 +18,10 @@ use bclean_tree::{EntryKind, NodeFlags, NodeId, SizeMode, Tree};
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::event::Event;
 use bmux_tui::geometry::Rect;
+use bmux_tui_components::panel_group::PanelDividerMode;
+use bmux_tui_components::panel_layout::{
+    Fallback, Member, PanelLayout, PanelLayoutOptions, PanelSpec, Size, panel, row,
+};
 use bmux_tui_components::uniform_list::UniformListState;
 
 use crate::analysis::{Analysis, AnalysisKey};
@@ -26,7 +30,7 @@ use crate::backend::{
     ExecutionEvent, ItemOutcome, PlanRequest, SafeSelection, ScanProgress,
 };
 use crate::dashboard::{DashGroup, DashPanel, DashState};
-use crate::hits::{Hits, Target};
+use crate::hits::{Hits, Split, Target};
 use crate::listing::{
     ClassStore, Lens, LensFilter, ListingCache, ListingKey, SortBy, SortSpec, top_level_paths,
 };
@@ -273,7 +277,6 @@ pub struct App<B: Backend> {
     pub(crate) rows: UniformListState,
     pub(crate) lens_rows: BTreeMap<Lens, UniformListState>,
     pub(crate) marked: BTreeSet<PathBuf>,
-    pub(crate) explain_open: bool,
     pub(crate) modal: Option<Modal>,
     pub(crate) volumes: Vec<VolumeStats>,
     pub(crate) alerts: Vec<AlertEvent>,
@@ -352,25 +355,118 @@ pub struct App<B: Backend> {
     pub(crate) node_layout_width: usize,
 }
 
-/// Divider positions, in percent of the width left of each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A panel on one side of a draggable divider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PanelKey {
+    /// The overview's left column (largest items, growth).
+    OverviewLeft,
+    /// The overview's right column (projects, activity).
+    OverviewRight,
+    /// The file list.
+    Listing,
+    /// The explain panel docked beside the file list.
+    Explain,
+    /// The type view's list of types.
+    TypeList,
+    /// The type view's largest files.
+    TypeFiles,
+}
+
+/// The resizable splits, one panel layout per divider: sizes, minimum widths and the explain
+/// panel's narrow-terminal fallback come from bmux's `panel_layout`.
+#[derive(Debug, Clone)]
 pub struct Splits {
     /// Overview columns.
-    pub overview: u16,
-    /// File list vs explain panel.
-    pub explain: u16,
+    pub overview: PanelLayout<PanelKey>,
+    /// File list vs explain panel. The explain panel is present while it is open, docks on
+    /// terminals at least 120 columns wide and is an overlay (a modal) below that.
+    pub explain: PanelLayout<PanelKey>,
     /// Type list vs its files.
-    pub types: u16,
+    pub types: PanelLayout<PanelKey>,
+}
+
+/// Minimum terminal width at which the explain panel docks to the right instead of a modal.
+const DOCK_EXPLAIN_WIDTH: u16 = 120;
+
+impl Splits {
+    /// The layout behind `split`.
+    pub const fn layout_mut(&mut self, split: Split) -> &mut PanelLayout<PanelKey> {
+        match split {
+            Split::Overview => &mut self.overview,
+            Split::Explain => &mut self.explain,
+            Split::Types => &mut self.types,
+        }
+    }
+
+    /// Whether the explain panel is open (docked or as a modal).
+    #[must_use]
+    pub fn explain_open(&self) -> bool {
+        self.explain.is_present(&PanelKey::Explain)
+    }
+
+    /// Opens or closes the explain panel.
+    pub fn set_explain_open(&mut self, open: bool) {
+        self.explain.set_present(&PanelKey::Explain, open);
+    }
+
+    /// Moves `split`'s divider to column `x` of `area` (where it was drawn), within both
+    /// sides' minimum widths. Returns whether it moved.
+    pub fn drag(&mut self, split: Split, area: Rect, x: u16) -> bool {
+        let layout = self.layout_mut(split);
+        let Some(at) = layout.arrange_in(area).dividers.first().map(|d| d.rect.x) else {
+            return false;
+        };
+        let moved = layout
+            .resize_divider(0, i32::from(x) - i32::from(at))
+            .is_ok();
+        // Nothing reads the events: sizes are not saved.
+        let _ = layout.drain_events();
+        moved
+    }
 }
 
 impl Default for Splits {
     fn default() -> Self {
+        let mut explain = side_by_side(
+            panel(PanelKey::Listing).fill(),
+            panel(PanelKey::Explain).size(Size::percent(40)),
+        )
+        .with_spec(&PanelKey::Listing, PanelSpec::new().min_width(40))
+        .with_spec(
+            &PanelKey::Explain,
+            PanelSpec::new()
+                .min_width(30)
+                .hide_below(DOCK_EXPLAIN_WIDTH)
+                .fallback(Fallback::Overlay),
+        );
+        explain.set_present(&PanelKey::Explain, false);
         Self {
-            overview: 55,
-            explain: 60,
-            types: 55,
+            overview: side_by_side(
+                panel(PanelKey::OverviewLeft).size(Size::percent(55)),
+                panel(PanelKey::OverviewRight).fill(),
+            )
+            .with_spec(&PanelKey::OverviewLeft, PanelSpec::new().min_width(24))
+            .with_spec(&PanelKey::OverviewRight, PanelSpec::new().min_width(24)),
+            explain,
+            types: side_by_side(
+                panel(PanelKey::TypeList).size(Size::percent(55)),
+                panel(PanelKey::TypeFiles).fill(),
+            )
+            .with_spec(&PanelKey::TypeList, PanelSpec::new().min_width(24))
+            .with_spec(&PanelKey::TypeFiles, PanelSpec::new().min_width(24)),
         }
     }
+}
+
+/// Two bordered panels side by side; the divider is the right panel's left border.
+fn side_by_side(left: Member<PanelKey>, right: Member<PanelKey>) -> PanelLayout<PanelKey> {
+    PanelLayout::new(row([left, right])).with_options(PanelLayoutOptions {
+        divider_mode: PanelDividerMode::Overlay {
+            before: 0,
+            after: 1,
+        },
+        ..PanelLayoutOptions::default()
+    })
 }
 
 impl<B: Backend> App<B> {
@@ -411,7 +507,6 @@ impl<B: Backend> App<B> {
             rows: UniformListState::new(),
             lens_rows: BTreeMap::new(),
             marked: BTreeSet::new(),
-            explain_open: false,
             modal: None,
             volumes: Vec::new(),
             alerts: Vec::new(),
@@ -1558,8 +1653,8 @@ impl<B: Backend> App<B> {
             KeyCode::Tab => self.set_lens(self.lens.cycle(key.shift)),
             KeyCode::Space => self.toggle_mark(),
             KeyCode::Escape => {
-                if self.explain_open {
-                    self.explain_open = false;
+                if self.splits.explain_open() {
+                    self.splits.set_explain_open(false);
                 } else if self.lens_filter.is_some() {
                     self.lens_filter = None;
                     self.rows = UniformListState::new();
@@ -1602,7 +1697,7 @@ impl<B: Backend> App<B> {
                         self.clamp_rows();
                     }
                     Some('/') => self.filter_editing = true,
-                    Some('i') => self.explain_open = !self.explain_open,
+                    Some('i') => self.splits.set_explain_open(!self.splits.explain_open()),
                     Some('?') => self.modal = Some(Modal::Help { scroll: 0 }),
                     Some('D') => self.set_view(View::Overview),
                     Some('x') => {

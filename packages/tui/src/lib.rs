@@ -49,7 +49,7 @@ mod types_view;
 pub mod views;
 pub mod widgets;
 
-pub use app::{App, ExecState, Handled, Menu, MessageLevel, Modal, Splits, TuiOptions};
+pub use app::{App, ExecState, Handled, Menu, MessageLevel, Modal, PanelKey, Splits, TuiOptions};
 pub use backend::{
     ActionOverride, Backend, BackendEvent, BackendMode, BackendStatus, CleanPlan, CleanReport,
     EventReceiver, EventSink, ExecutionEvent, ItemOutcome, PlanItem, PlanRequest, SafeSelection,

@@ -1158,6 +1158,49 @@ fn starts_on_the_dashboard_and_opens_the_initial_directory() {
 }
 
 #[test]
+fn the_explain_panel_docks_resizes_and_falls_back_to_a_modal() {
+    let (mut app, mut rx) = setup(backend());
+    press(&mut app, &mut rx, &[ch('j'), ch('i')]);
+    let divider = |app: &App<InMemoryBackend>| {
+        app.frame_hits
+            .iter()
+            .find(|(_, t)| matches!(t, Target::Split(crate::hits::Split::Explain, _)))
+            .map(|(area, _)| *area)
+    };
+    let wide = render_to_text(&mut app, 140, 24).join("\n");
+    assert!(wide.contains("Explain (i)"), "{wide}");
+    // 40% of the width, on the right.
+    let area = divider(&app).expect("a docked explain panel");
+    assert_eq!(area.x, 84);
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Down(MouseButton::Left),
+        Point::new(area.x, area.y),
+    )));
+    // Dragged past its minimum, the file list keeps 40 columns.
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Drag(MouseButton::Left),
+        Point::new(10, area.y),
+    )));
+    app.handle_event(&Event::Mouse(MouseEvent::new(
+        MouseEventKind::Up(MouseButton::Left),
+        Point::new(10, area.y),
+    )));
+    let _ = render_to_text(&mut app, 140, 24);
+    // (The panel's new share of the width may round down by a cell.)
+    let x = divider(&app).expect("still docked").x;
+    assert!((40..=41).contains(&x), "{x}");
+    // Narrower than 120 columns it is a modal, without a divider.
+    let narrow = render_to_text(&mut app, 100, 24).join("\n");
+    assert!(narrow.contains("i/esc to close"), "{narrow}");
+    assert_eq!(divider(&app), None);
+    // Closed, it is neither.
+    press(&mut app, &mut rx, &[ch('i')]);
+    let closed = render_to_text(&mut app, 140, 24).join("\n");
+    assert!(!closed.contains("Explain (i)"), "{closed}");
+    assert_eq!(divider(&app), None);
+}
+
+#[test]
 fn render_explain_and_progress() {
     let (mut app, mut rx) = setup(backend());
     press(&mut app, &mut rx, &[ch('j'), ch('i')]);
@@ -1520,7 +1563,14 @@ fn dividers_drag_to_resize() {
         MouseEventKind::Drag(MouseButton::Left),
         Point::new(42, area.y),
     )));
-    assert_eq!(app.splits.overview, 30);
+    // The divider is drawn where it was dropped.
+    let _ = render_to_text(&mut app, 140, 40);
+    let moved = app
+        .frame_hits
+        .iter()
+        .find(|(_, t)| matches!(t, Target::Split(..)))
+        .map(|(area, _)| area.x);
+    assert_eq!(moved, Some(42));
     app.handle_event(&Event::Mouse(MouseEvent::new(
         MouseEventKind::Up(MouseButton::Left),
         Point::new(42, area.y),

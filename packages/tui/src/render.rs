@@ -27,7 +27,7 @@ use bmux_tui_components::uniform_list::UniformList;
 use bmux_keyboard::KeyCode;
 use bmux_tui::hit::HitRole;
 
-use crate::app::{App, ExecState, Menu, MessageLevel, Modal, View};
+use crate::app::{App, ExecState, Menu, MessageLevel, Modal, PanelKey, View};
 use crate::backend::{ActionOverride, Backend, BackendMode, CleanPlan, ItemOutcome, PlanItem};
 use crate::format;
 use crate::hits::{Hits, Split, Target};
@@ -36,14 +36,6 @@ use crate::listing::{Lens, SortBy};
 pub const ACCENT: Color = Color::Cyan;
 pub const MUTED: Style = Style::new().fg(Color::BrightBlack);
 pub const SELECTED: Style = Style::new().bg(Color::Blue).fg(Color::BrightWhite);
-/// Minimum terminal width at which the explain panel docks to the right instead of a modal.
-const DOCK_EXPLAIN_WIDTH: u16 = 120;
-
-/// `percent` of `width`.
-#[must_use]
-pub fn percent_of(width: u16, percent: u16) -> u16 {
-    u16::try_from(u32::from(width) * u32::from(percent) / 100).unwrap_or(width)
-}
 
 pub const fn rect_local(rect: Rect) -> LocalRect {
     LocalRect::terminal(rect)
@@ -93,8 +85,14 @@ pub fn render<B: Backend>(app: &mut App<B>, cx: &mut PaintCx<'_, '_>) {
     }
     render_status(app, cx, row(full, full.height - 2));
     render_hints(app, cx, row(full, full.height - 1));
-    let explain_modal =
-        app.explain_open && app.view == View::Files && full.width < DOCK_EXPLAIN_WIDTH;
+    // Too narrow to dock, the explain panel is an overlay: a modal.
+    let explain_modal = app.view == View::Files
+        && app
+            .splits
+            .explain
+            .arrange(body)
+            .overlays
+            .contains(&PanelKey::Explain);
     if explain_modal {
         render_explain_modal(app, cx, full);
     }
@@ -493,17 +491,13 @@ impl Columns {
 }
 
 fn render_browser<B: Backend>(app: &mut App<B>, cx: &mut PaintCx<'_, '_>, body: Rect) {
-    let docked = app.explain_open && body.width >= DOCK_EXPLAIN_WIDTH;
-    let (list_area, explain_area) = if docked {
-        let panel = body.width - percent_of(body.width, app.splits.explain);
-        let panel = panel.clamp(30, body.width - 40);
-        (
-            Rect::new(body.x, body.y, body.width - panel, body.height),
-            Some(Rect::new(body.right() - panel, body.y, panel, body.height)),
-        )
-    } else {
-        (body, None)
-    };
+    let arrangement = app.splits.explain.arrange(body);
+    let list_area = arrangement
+        .panel(&PanelKey::Listing)
+        .map_or(body, |placed| placed.rect);
+    let explain_area = arrangement
+        .panel(&PanelKey::Explain)
+        .map(|placed| placed.rect);
     let header = row(list_area, 0);
     let rows_area = Rect::new(
         list_area.x,
@@ -581,12 +575,7 @@ fn render_browser<B: Backend>(app: &mut App<B>, cx: &mut PaintCx<'_, '_>, body: 
             TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::None),
         );
         cx.paint_component(&pane, area);
-        app.hit(
-            cx,
-            Rect::new(area.x, area.y, 1, area.height),
-            Target::Split(Split::Explain, body),
-            HitRole::ResizeHandle,
-        );
+        app.split_hits(cx, Split::Explain, body, &arrangement);
     }
 }
 

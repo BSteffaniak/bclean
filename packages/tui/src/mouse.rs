@@ -11,9 +11,10 @@ use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind, MouseModif
 use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::hit::{HitRegion, HitRole};
 use bmux_tui::paint::PaintCx;
+use bmux_tui_components::panel_layout::Arrangement;
 use bmux_tui_components::uniform_list::UniformList;
 
-use crate::app::{App, Handled, Key, Menu, MessageLevel, Modal, View};
+use crate::app::{App, Handled, Key, Menu, MessageLevel, Modal, PanelKey, View};
 use crate::backend::{ActionOverride, Backend};
 use crate::dashboard::DashPanel;
 use crate::hits::{Split, Target};
@@ -94,6 +95,24 @@ impl<B: Backend> App<B> {
                 .layer(self.hit_layer.get()),
         );
         hits.push(area, target);
+    }
+
+    /// Registers the dividers of `split`'s layout as arranged in `area`.
+    pub(crate) fn split_hits(
+        &self,
+        cx: &mut PaintCx<'_, '_>,
+        split: Split,
+        area: Rect,
+        arrangement: &Arrangement<PanelKey>,
+    ) {
+        for divider in &arrangement.dividers {
+            self.hit(
+                cx,
+                divider.rect,
+                Target::Split(split, area),
+                HitRole::ResizeHandle,
+            );
+        }
     }
 
     /// Whether the pointer is over `target`.
@@ -353,17 +372,12 @@ impl<B: Backend> App<B> {
 
     fn drag_to(&mut self, point: Point, target: Option<&Target>) -> Handled {
         match self.drag {
-            Some(Drag::Split(split, area)) if area.width > 0 => {
-                let offset = point.x.saturating_sub(area.x);
-                let percent = u16::try_from(u32::from(offset) * 100 / u32::from(area.width))
-                    .unwrap_or(50)
-                    .clamp(20, 80);
-                match split {
-                    Split::Overview => self.splits.overview = percent,
-                    Split::Explain => self.splits.explain = percent,
-                    Split::Types => self.splits.types = percent,
+            Some(Drag::Split(split, area)) => {
+                if self.splits.drag(split, area, point.x) {
+                    Handled::Redraw
+                } else {
+                    Handled::Ignored
                 }
-                Handled::Redraw
             }
             Some(Drag::Timeline(start)) => {
                 if let Some(Target::Day(column)) = target
@@ -612,7 +626,7 @@ impl<B: Backend> App<B> {
             }
             MenuAction::Explain => {
                 self.show_in_browser(&path, false);
-                self.explain_open = true;
+                self.splits.set_explain_open(true);
             }
             MenuAction::Reveal => match reveal(&path) {
                 Ok(()) => self.info(

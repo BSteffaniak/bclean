@@ -13,7 +13,7 @@ use bmux_tui::text::{Line, Span};
 use bmux_tui::text_width::{display_width, truncate_to_display_width};
 
 use crate::analysis::{Family, TypeStat};
-use crate::app::{App, Handled, Key, MessageLevel, View};
+use crate::app::{App, Handled, Key, MessageLevel, PanelKey, View};
 use crate::backend::Backend;
 use crate::dashboard::{panel, tilde};
 use crate::format;
@@ -85,14 +85,14 @@ impl<B: Backend> App<B> {
             return;
         }
         let list_area = Rect::new(body.x, body.y, body.width, body.height - 1);
-        let left_width = crate::render::percent_of(list_area.width, self.splits.types);
-        let left = Rect::new(list_area.x, list_area.y, left_width, list_area.height);
-        let right = Rect::new(
-            list_area.x + left_width,
-            list_area.y,
-            list_area.width - left_width,
-            list_area.height,
-        );
+        let arrangement = self.splits.types.arrange(list_area);
+        let rect_of = |key| {
+            arrangement
+                .panel(&key)
+                .map(|placed| placed.rect)
+                .unwrap_or_default()
+        };
+        let (left, right) = (rect_of(PanelKey::TypeList), rect_of(PanelKey::TypeFiles));
         let title = if self.types.families {
             "By family (g: by extension)"
         } else {
@@ -215,13 +215,7 @@ impl<B: Backend> App<B> {
                 self.hit(cx, area, target, HitRole::ListItem);
             }
         }
-        // The divider between the lists.
-        self.hit(
-            cx,
-            Rect::new(right.x, right.y, 1, right.height),
-            Target::Split(Split::Types, list_area),
-            HitRole::ResizeHandle,
-        );
+        self.split_hits(cx, Split::Types, list_area, &arrangement);
 
         let mut footer = format!(
             "  {} in {} files",
