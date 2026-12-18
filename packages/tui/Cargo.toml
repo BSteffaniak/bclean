@@ -28,8 +28,9 @@ bmux_tui_components = { workspace = true, features = [
     "uniform-list",
 ] }
 bmux_tui_runtime = { workspace = true, features = ["terminal-io"] }
+switchy_async = { workspace = true, features = ["time"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["sync"] }
 
 [features]
 default = []

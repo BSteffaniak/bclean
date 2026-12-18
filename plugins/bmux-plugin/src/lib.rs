@@ -1,16 +1,17 @@
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
-#![cfg_attr(feature = "static-bundled", allow(dead_code))]
 
 //! bmux plugin surfacing bclean disk-pressure status and alerts.
 //!
-//! This is a bmux *native* plugin (a `cdylib` loaded by the bmux server). On activation it
-//! starts a background [`monitor::Monitor`] thread that keeps a live view of the bclean daemon
-//! (status, volumes, alerts, plus a `Subscribe { Volumes, Alerts }` event stream), reconnecting
-//! with backoff while the daemon is down. The monitor mirrors that view to bmux's tab bar (a
-//! status item plus toasts for new alerts) when bmux attributes those calls to this plugin; see
-//! [`tab_bar`]. Commands read the same view:
+//! This is a bmux plugin written against the bmux plugin author API: one [`author::Plugin`]
+//! whose manifest is generated from `bpdl/bclean.bpdl`, packaged as a dynamic library by bmux's
+//! plugin packager. When the bmux server activates it, it starts a background
+//! [`monitor::Monitor`] thread that keeps a live view of the bclean daemon (status, volumes,
+//! alerts, plus a `Subscribe { Volumes, Alerts }` event stream), reconnecting with backoff while
+//! the daemon is down. The monitor mirrors that view to bmux's tab bar (a status item plus toasts
+//! for new alerts) through the activation's host services; see [`tab_bar`]. Commands read the
+//! same view:
 //!
 //! * `status`: detailed report (CLI) or a one-line status message (keybinding)
 //! * `segment`: the compact status segment (e.g. `◕ 87% /  ⚠ 2`), for prompts and bars
@@ -23,208 +24,265 @@ pub mod settings;
 pub mod status;
 pub mod tab_bar;
 
+/// Plugin declaration generated from the BPDL package.
+pub mod declaration {
+    bmux_plugin_schema_macros::schema! {
+        source: "bpdl/bclean.bpdl",
+        manifest: true,
+    }
+}
+
+use std::sync::{Arc, Mutex, PoisonError};
+
 use bclean_model::AlertEvent;
 use bclean_protocol::Endpoint;
 use bmux_plugin::ServiceCaller as _;
-use bmux_plugin_sdk::prelude::*;
+use bmux_plugin_sdk::author::{self, Activation, Call, Deactivation, Declarations, Plugin};
 use bmux_plugin_sdk::{
-    COMMAND_OUTCOME_STATUS_MESSAGE_KEY, EXIT_USAGE, NativeLifecycleContext,
-    record_command_outcome_metadata,
+    COMMAND_OUTCOME_STATUS_MESSAGE_KEY, EXIT_OK, EXIT_USAGE, NativeCommandContext,
+    NativeLifecycleContext, PluginCommandError, ServiceKind, record_command_outcome_metadata,
 };
 use bmux_tabs_plugin_api::tabs_commands::{
     self, PaneAck, PaneDirection, PaneMutationError,
     client::{CreateFloatingPaneRequest, LaunchPaneRequest},
 };
 
-use crate::monitor::Monitor;
+use crate::monitor::{Monitor, Shared};
 use crate::settings::{OpenLayout, Settings};
 use crate::status::{Connection, Snapshot, Style};
-use crate::tab_bar::{Publisher, ServiceTabBar};
+use crate::tab_bar::{Publisher, ServiceTabBar, TabBar};
 
-/// The plugin manifest (also used by `export_plugin!`).
-pub const PLUGIN_MANIFEST: &str = include_str!("../plugin.toml");
+/// The generated plugin manifest.
+pub const PLUGIN_MANIFEST: &str = declaration::PLUGIN_MANIFEST;
 
 /// Capability required to call `bmux.tabs` mutating commands.
 const TABS_WRITE: &str = "bmux.tabs.write";
 /// Plugin id of the `bmux.tabs` service provider.
 const BMUX_TABS: &str = "bmux.tabs";
 
-/// The plugin instance. bmux keeps one per provider process.
+/// The plugin instance. bmux creates one per host scope; the bmux server's runs the monitor.
 #[derive(Default)]
 pub struct BcleanPlugin {
-    monitor: Option<Monitor>,
+    monitor: Mutex<Option<Monitor>>,
 }
 
 impl BcleanPlugin {
-    /// The monitor's live snapshot once it has reported in this process, otherwise a one-shot
-    /// query (for example when the command runs in a process without the monitor).
-    fn snapshot(&self, settings: &Settings, endpoint: &Endpoint) -> Snapshot {
-        if let Some(monitor) = &self.monitor {
-            let snapshot = monitor.shared().snapshot();
-            if snapshot.connection != Connection::Connecting {
-                return snapshot;
-            }
-        }
-        daemon::one_shot_snapshot(&daemon::client_options(
-            endpoint.clone(),
-            settings,
-            settings.autostart,
-        ))
-    }
-
-    fn take_pending(&self) -> Vec<AlertEvent> {
+    /// The running monitor's shared state, if this instance runs one.
+    fn shared(&self) -> Option<Arc<Shared>> {
         self.monitor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|m| m.shared().take_pending())
-            .unwrap_or_default()
+            .map(|monitor| Arc::clone(monitor.shared()))
     }
 
-    fn run_status(&self, context: &NativeCommandContext) -> Result<i32, PluginCommandError> {
-        let (settings, endpoint) = invocation_config(context)?;
-        let snapshot = self.snapshot(&settings, &endpoint);
-        let pending = self.take_pending();
-        let mut details = status::render_details(&snapshot, &settings, &endpoint.to_string());
-        if !pending.is_empty() {
-            details.push_str("new since last check:\n");
-            for alert in &pending {
-                details.push_str("  ");
-                details.push_str(&status::alert_line(alert));
-                details.push('\n');
-            }
-        }
-        let summary = match pending.as_slice() {
-            [] => status::render_summary(&snapshot, &settings),
-            [only] => format!("bclean: {}", status::alert_line(only)),
-            [first, rest @ ..] => format!(
-                "bclean: {} (+{} more new)",
-                status::alert_line(first),
-                rest.len()
-            ),
-        };
-        report(context, details.trim_end(), &summary);
-        Ok(EXIT_OK)
-    }
-
-    fn run_segment(&self, context: &NativeCommandContext) -> Result<i32, PluginCommandError> {
-        let (settings, endpoint) = invocation_config(context)?;
-        let mut style = Style::Plain;
-        for argument in &context.arguments {
-            match argument.as_str() {
-                "--ansi" | "--color" | "true" => style = Style::Ansi,
-                "false" => {}
-                other => {
-                    return Err(PluginCommandError::new(
-                        EXIT_USAGE,
-                        format!("segment does not accept argument '{other}'"),
-                    ));
-                }
-            }
-        }
-        let snapshot = self.snapshot(&settings, &endpoint);
-        let segment = status::render_segment(&snapshot, &settings, style);
-        let plain = status::render_segment(&snapshot, &settings, Style::Plain);
-        report(context, &segment, &plain);
-        Ok(EXIT_OK)
-    }
-
-    fn run_ack(&self, context: &NativeCommandContext) -> Result<i32, PluginCommandError> {
-        let (settings, endpoint) = invocation_config(context)?;
-        // Acknowledging never starts a daemon: with no daemon there is nothing to acknowledge.
-        let options = daemon::client_options(endpoint, &settings, false);
-        let count = daemon::block_on(async {
-            let mut client = daemon::connect(&options).await?;
-            daemon::ack_all(&mut client).await
-        })?
-        .map_err(|e| {
-            PluginCommandError::unavailable(format!("bclean: {}", daemon::describe(&e)))
-        })?;
-        if let Some(monitor) = &self.monitor {
-            monitor.shared().clear_alerts();
-        }
-        let message = match count {
-            0 => "bclean: no active alerts".to_owned(),
-            1 => "bclean: acknowledged 1 alert".to_owned(),
-            n => format!("bclean: acknowledged {n} alerts"),
-        };
-        report(context, &message, &message);
-        Ok(EXIT_OK)
-    }
-
-    fn activate_monitor(&mut self, context: &NativeLifecycleContext) {
-        self.monitor = None;
-        let settings = match Settings::from_value(context.settings.clone()) {
-            Ok(settings) => settings,
-            Err(error) => {
-                // Never fail activation (that would abort bmux startup); stay passive instead.
-                eprintln!("bclean: invalid plugin settings, monitor disabled: {error}");
-                return;
-            }
-        };
-        if !settings.monitor {
-            return;
-        }
-        let endpoint = match daemon::resolve_endpoint(&settings) {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                eprintln!("bclean: cannot resolve daemon socket, monitor disabled: {error}");
-                return;
-            }
-        };
-        let options = daemon::client_options(endpoint, &settings, settings.autostart);
-        let started = if settings.tab_bar {
-            // The monitor thread calls the tab bar through this activation's context.
-            let publisher = Publisher::new(
-                Box::new(ServiceTabBar::new(context.clone())),
-                settings.clone(),
-            );
-            Monitor::start_with_tab_bar(publisher, settings, options)
-        } else {
-            Monitor::start(settings, options)
-        };
-        match started {
-            Ok(monitor) => self.monitor = Some(monitor),
-            Err(error) => eprintln!("bclean: failed to start monitor: {error}"),
-        }
+    /// Runs a synchronous command `body` on the host's blocking pool, with the monitor's state,
+    /// keeping the status message it records.
+    async fn run(
+        &self,
+        cx: &Call,
+        name: &'static str,
+        context: NativeCommandContext,
+        body: fn(Option<&Shared>, &NativeCommandContext) -> Result<i32, PluginCommandError>,
+    ) -> author::Result<i32> {
+        let shared = self.shared();
+        cx.blocking_captured(name, move || body(shared.as_deref(), &context))
+            .await?
     }
 }
 
-impl RustPlugin for BcleanPlugin {
-    type Contract = bmux_plugin_sdk::NoPluginContract;
-
-    fn run_command(&mut self, context: NativeCommandContext) -> Result<i32, PluginCommandError> {
-        let result = bmux_plugin_sdk::route_command!(context, {
-            "status" => self.run_status(&context),
-            "segment" => self.run_segment(&context),
-            "ack-alerts" => self.run_ack(&context),
-            "open" => run_open(&context),
-        });
-        // A dynamically loaded plugin's error message does not reach the host's outcome
-        // capture (it lives in this library's copy of the SDK), so print it ourselves on the CLI.
-        if let Err(error) = &result
-            && context.invocation_source.is_cli()
-        {
-            eprintln!("{}", error.message);
-        }
-        result
+// One handler per command the manifest declares (BPDL `cli-command`s: raw argv, exit code).
+impl declaration::Commands for BcleanPlugin {
+    async fn status(&self, cx: &Call, context: NativeCommandContext) -> author::Result<i32> {
+        self.run(cx, "status", context, run_status).await
     }
 
-    fn activate(&mut self, context: NativeLifecycleContext) -> Result<i32, PluginCommandError> {
-        self.activate_monitor(&context);
-        Ok(EXIT_OK)
+    async fn segment(&self, cx: &Call, context: NativeCommandContext) -> author::Result<i32> {
+        self.run(cx, "segment", context, run_segment).await
     }
 
-    fn deactivate(&mut self, _context: NativeLifecycleContext) -> Result<i32, PluginCommandError> {
-        if let Some(mut monitor) = self.monitor.take() {
-            monitor.stop();
-            // The tab bar keeps items until their owner clears them.
-            monitor.shared().clear_tab_bar();
-        }
-        Ok(EXIT_OK)
+    async fn ack_alerts(&self, cx: &Call, context: NativeCommandContext) -> author::Result<i32> {
+        self.run(cx, "ack-alerts", context, run_ack).await
+    }
+
+    async fn open(&self, cx: &Call, context: NativeCommandContext) -> author::Result<i32> {
+        self.run(cx, "open", context, |_, context| run_open(context))
+            .await
     }
 }
 
-// The macro body declares its own `MANIFEST` static, so pass the literal here.
-bmux_plugin_sdk::export_plugin!(BcleanPlugin, include_str!("../plugin.toml"));
+impl Plugin for BcleanPlugin {
+    fn declare(d: &mut Declarations<Self>) {
+        d.commands::<dyn declaration::Commands>();
+    }
+
+    async fn activate(&self, cx: &mut Activation) -> author::Result<()> {
+        // A one-shot CLI command gets a fresh instance of its own: it queries the daemon once
+        // instead of running a monitor for the length of the command.
+        if cx.lifecycle().scope.cli_command.is_some() {
+            return Ok(());
+        }
+        let native = cx.native().clone();
+        let monitor =
+            author::blocking("bclean-start-monitor", move || start_monitor(&native)).await?;
+        *self.monitor.lock().unwrap_or_else(PoisonError::into_inner) = monitor;
+        Ok(())
+    }
+
+    async fn deactivate(&self, _cx: &mut Deactivation) -> author::Result<()> {
+        let monitor = self
+            .monitor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut monitor) = monitor {
+            author::blocking("bclean-stop-monitor", move || {
+                monitor.stop();
+                // The tab bar keeps items until their owner clears them.
+                monitor.shared().clear_tab_bar();
+            })
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+bmux_plugin_sdk::plugin!(BcleanPlugin);
+
+/// The monitor's live snapshot once it has reported, otherwise a one-shot query (for example
+/// when the command runs in a process without the monitor).
+fn snapshot(shared: Option<&Shared>, settings: &Settings, endpoint: &Endpoint) -> Snapshot {
+    if let Some(shared) = shared {
+        let snapshot = shared.snapshot();
+        if snapshot.connection != Connection::Connecting {
+            return snapshot;
+        }
+    }
+    daemon::one_shot_snapshot(&daemon::client_options(
+        endpoint.clone(),
+        settings,
+        settings.autostart,
+    ))
+}
+
+fn take_pending(shared: Option<&Shared>) -> Vec<AlertEvent> {
+    shared.map(Shared::take_pending).unwrap_or_default()
+}
+
+fn run_status(
+    shared: Option<&Shared>,
+    context: &NativeCommandContext,
+) -> Result<i32, PluginCommandError> {
+    let (settings, endpoint) = invocation_config(context)?;
+    let snapshot = snapshot(shared, &settings, &endpoint);
+    let pending = take_pending(shared);
+    let mut details = status::render_details(&snapshot, &settings, &endpoint.to_string());
+    if !pending.is_empty() {
+        details.push_str("new since last check:\n");
+        for alert in &pending {
+            details.push_str("  ");
+            details.push_str(&status::alert_line(alert));
+            details.push('\n');
+        }
+    }
+    let summary = match pending.as_slice() {
+        [] => status::render_summary(&snapshot, &settings),
+        [only] => format!("bclean: {}", status::alert_line(only)),
+        [first, rest @ ..] => format!(
+            "bclean: {} (+{} more new)",
+            status::alert_line(first),
+            rest.len()
+        ),
+    };
+    report(context, details.trim_end(), &summary);
+    Ok(EXIT_OK)
+}
+
+fn run_segment(
+    shared: Option<&Shared>,
+    context: &NativeCommandContext,
+) -> Result<i32, PluginCommandError> {
+    let (settings, endpoint) = invocation_config(context)?;
+    let mut style = Style::Plain;
+    for argument in &context.arguments {
+        match argument.as_str() {
+            "--ansi" | "--color" | "true" => style = Style::Ansi,
+            "false" => {}
+            other => {
+                return Err(PluginCommandError::new(
+                    EXIT_USAGE,
+                    format!("segment does not accept argument '{other}'"),
+                ));
+            }
+        }
+    }
+    let snapshot = snapshot(shared, &settings, &endpoint);
+    let segment = status::render_segment(&snapshot, &settings, style);
+    let plain = status::render_segment(&snapshot, &settings, Style::Plain);
+    report(context, &segment, &plain);
+    Ok(EXIT_OK)
+}
+
+fn run_ack(
+    shared: Option<&Shared>,
+    context: &NativeCommandContext,
+) -> Result<i32, PluginCommandError> {
+    let (settings, endpoint) = invocation_config(context)?;
+    // Acknowledging never starts a daemon: with no daemon there is nothing to acknowledge.
+    let options = daemon::client_options(endpoint, &settings, false);
+    let count = daemon::block_on(async {
+        let mut client = daemon::connect(&options).await?;
+        daemon::ack_all(&mut client).await
+    })?
+    .map_err(|e| PluginCommandError::unavailable(format!("bclean: {}", daemon::describe(&e))))?;
+    if let Some(shared) = shared {
+        shared.clear_alerts();
+    }
+    let message = match count {
+        0 => "bclean: no active alerts".to_owned(),
+        1 => "bclean: acknowledged 1 alert".to_owned(),
+        n => format!("bclean: acknowledged {n} alerts"),
+    };
+    report(context, &message, &message);
+    Ok(EXIT_OK)
+}
+
+/// Starts the background monitor for an activation, or nothing when the settings turn it off
+/// or are invalid (activation never fails: that would abort bmux startup).
+fn start_monitor(context: &NativeLifecycleContext) -> Option<Monitor> {
+    let settings = match Settings::from_value(context.settings.clone()) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("bclean: invalid plugin settings, monitor disabled: {error}");
+            return None;
+        }
+    };
+    if !settings.monitor {
+        return None;
+    }
+    let endpoint = match daemon::resolve_endpoint(&settings) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            eprintln!("bclean: cannot resolve daemon socket, monitor disabled: {error}");
+            return None;
+        }
+    };
+    let options = daemon::client_options(endpoint, &settings, settings.autostart);
+    let started = if settings.tab_bar {
+        // The monitor thread calls the tab bar through the activation's host services, which
+        // the host attributes to this plugin and closes when the activation ends.
+        let tab_bar: Box<dyn TabBar> = match context.host_service_port.clone() {
+            Some(services) => Box::new(ServiceTabBar::new(services)),
+            None => Box::new(ServiceTabBar::new(context.clone())),
+        };
+        Monitor::start_with_tab_bar(Publisher::new(tab_bar, settings.clone()), settings, options)
+    } else {
+        Monitor::start(settings, options)
+    };
+    started
+        .inspect_err(|error| eprintln!("bclean: failed to start monitor: {error}"))
+        .ok()
+}
 
 /// Parses this invocation's settings and resolves the daemon endpoint.
 fn invocation_config(

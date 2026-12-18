@@ -1,0 +1,38 @@
+// Manifest of the bclean bmux plugin: its world, component and CLI commands.
+plugin bclean version 1;
+
+/// What the plugin needs from bmux. Everything is optional so it still loads when the tab bar
+/// or the tabs plugin is disabled.
+world bclean {
+    require optional capability bmux.tab_bar.notify;
+    require optional capability bmux.tab_bar.status.read;
+    require optional capability bmux.tab_bar.status.write;
+    require optional capability bmux.tabs.write;
+
+    require optional plugin bmux.tabs ">=0.0.1-alpha.0";
+    require optional plugin bmux.tab_bar ">=0.0.1-alpha.0";
+}
+
+component {
+    name "bclean";
+    description "bclean disk-pressure status, alerts, and TUI launcher";
+    homepage "https://github.com/BSteffaniak/bclean";
+    roles backend;
+}
+
+cli-command status "Show bclean daemon, volume, and alert details" {
+    path bclean status;
+}
+
+cli-command segment "Print the compact disk-pressure segment (e.g. for a shell prompt)" {
+    path bclean segment;
+    option ansi: boolean summary "Color the segment with ANSI escapes";
+}
+
+cli-command ack-alerts "Acknowledge all active bclean alerts" {
+    path bclean ack-alerts;
+}
+
+cli-command open "Open a pane running the bclean TUI" {
+    path bclean open;
+}

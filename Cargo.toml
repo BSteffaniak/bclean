@@ -37,6 +37,7 @@ bclean_watch = { version = "0.1.0", path = "packages/watch", default-features = 
 bmux_config_composition = { git = "https://github.com/BSteffaniak/bmux", branch = "master", default-features = false }
 bmux_keyboard = { git = "https://github.com/BSteffaniak/bmux", branch = "master", default-features = false }
 bmux_plugin = { git = "https://github.com/BSteffaniak/bmux", branch = "master", default-features = false }
+bmux_plugin_schema_macros = { git = "https://github.com/BSteffaniak/bmux", branch = "master", default-features = false }
 bmux_plugin_sdk = { git = "https://github.com/BSteffaniak/bmux", branch = "master", default-features = false }
 bmux_tab_bar_plugin_api = { git = "https://github.com/BSteffaniak/bmux", branch = "master", default-features = false }
 bmux_tabs_plugin_api = { git = "https://github.com/BSteffaniak/bmux", branch = "master", default-features = false }
@@ -76,6 +77,7 @@ crossbeam-deque = { version = "0.8.8", default-features = false, features = [
 ] }
 parking_lot = { version = "0.13.0", default-features = false }
 rayon = { version = "1.12.0", default-features = false }
+switchy_async = { version = "0.6.0", default-features = false }
 tokio = { version = "1.54.1", default-features = false }
 interprocess = { version = "2.4.7", default-features = false }
 
@@ -94,11 +96,11 @@ windows-sys = { version = "0.61.2", default-features = false }
 gix = { version = "0.90.0", default-features = false }
 
 # Persistence
-switchy_database = { version = "0.5.0", default-features = false, features = [
+switchy_database = { version = "0.6.0", default-features = false, features = [
     "schema",
     "sqlite-rusqlite",
 ] }
-switchy_database_connection = { version = "0.5.0", default-features = false, features = [
+switchy_database_connection = { version = "0.6.0", default-features = false, features = [
     "sqlite-rusqlite",
 ] }
 xxhash-rust = { version = "0.8.19", default-features = false }
@@ -137,23 +139,12 @@ strip = "none"
 # Follow MoosicBox master for every switchy/moosicbox crate (direct or via bmux) so they unify.
 moosicbox_assert = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 moosicbox_profiles = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_async = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_async_macros = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_database = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_database_connection = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_env = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_fs = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_http = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_http_models = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_mdns = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_random = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_schema = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_tcp = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_telemetry = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_time = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_upnp = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
 switchy_uuid = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_web_server = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_web_server_core = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }
-switchy_web_server_cors = { git = "https://github.com/MoosicBox/MoosicBox", branch = "master" }

@@ -103,10 +103,10 @@ fn render_program<B: Backend>(program: &mut BcleanProgram<B>, cx: &mut PaintCx<'
 /// * [`TuiError::Runtime`] if the async runtime cannot be created
 /// * [`TuiError::Io`] if the terminal cannot be initialized, drawn, or restored, or input fails
 pub fn run<B: Backend>(backend: B, options: TuiOptions) -> Result<TuiExit, TuiError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+    // bmux's TUI runtime runs on switchy_async's runtime (its native backend off Windows).
+    let rt = switchy_async::runtime::Builder::new()
         .build()
-        .map_err(TuiError::Runtime)?;
+        .map_err(|error| TuiError::Runtime(std::io::Error::other(error)))?;
     rt.block_on(run_async(backend, options))
 }
 
@@ -149,7 +149,7 @@ async fn run_in_terminal<B: Backend>(
 
     // Backend events → runtime (bounded admission applies backpressure to this task only).
     let forward = handle.clone();
-    let forwarder = tokio::spawn(async move {
+    let forwarder = switchy_async::task::spawn(async move {
         while let Some(event) = events.recv().await {
             if forward.send(Msg::Backend(event)).await.is_err() {
                 break;
@@ -158,8 +158,8 @@ async fn run_in_terminal<B: Backend>(
     });
     // Animation ticks; coalesced so a slow frame never builds a backlog.
     let tick_handle = handle.clone();
-    let ticker = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(120));
+    let ticker = switchy_async::task::spawn(async move {
+        let mut interval = switchy_async::time::interval(Duration::from_millis(120));
         loop {
             interval.tick().await;
             if tick_handle
